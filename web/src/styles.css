@@ -15,6 +15,7 @@
   --radius: 10px;
   --sidebar: 310px;
   --col-min: 300px;
+  --strip-w: 2.25rem;
   font-family: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   font-size: 14px;
   line-height: 1.5;
@@ -435,10 +436,17 @@ textarea {
   margin-top: 1rem;
 }
 .prompt {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
   background: var(--accent-soft);
   border-radius: var(--radius);
   padding: 0.6rem 0.85rem;
   margin-bottom: 0.6rem;
+}
+.prompt-main {
+  flex: 1;
+  min-width: 0;
 }
 .prompt-title {
   font-size: 0.75rem;
@@ -1224,4 +1232,257 @@ textarea {
 }
 .transcript {
   max-width: 860px;
+}
+
+/* ---------------------------------------------------------------- phase 2: answer actions */
+
+.answer {
+  position: relative;
+}
+.answer-actions {
+  position: absolute;
+  top: 0.4rem;
+  right: 0.4rem;
+  z-index: 2;
+  display: flex;
+  gap: 0.25rem;
+  padding: 0.15rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--surface) 88%, transparent);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  box-shadow: 0 2px 10px rgb(0 0 0 / 0.08);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.12s;
+}
+.answer:hover > .answer-actions,
+.answer:focus-within > .answer-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+.answer-action {
+  border: none;
+  background: transparent;
+  padding: 0.12rem 0.45rem;
+  font-size: 0.78rem;
+  border-radius: 6px;
+  color: var(--muted);
+}
+.answer-action:hover:not(:disabled) {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.answer-continue {
+  color: var(--warn);
+}
+
+/* ---------------------------------------------------------------- column controls */
+
+.lane-controls {
+  gap: 0.1rem;
+}
+.lane-maximize,
+.lane-hide {
+  border-color: transparent;
+  color: var(--muted);
+  opacity: 0.6;
+}
+.column-header:hover .lane-maximize,
+.column-header:hover .lane-hide,
+.lane-maximize.active {
+  opacity: 1;
+}
+.lane-maximize.active {
+  color: var(--accent);
+}
+.drag-handle {
+  flex: none;
+  align-self: center;
+  margin-right: -0.15rem;
+  color: var(--muted);
+  font-size: 0.8rem;
+  cursor: grab;
+  opacity: 0;
+  transition: opacity 0.12s;
+  user-select: none;
+}
+.column-header:hover .drag-handle {
+  opacity: 0.7;
+}
+.column-header.dragging,
+.lane-strip.dragging {
+  opacity: 0.45;
+}
+.column-header.drag-over,
+.lane-strip.drag-over {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+/* a collapsed (hidden or maximized-away) column: a narrow strip with its letter */
+.lane-strip {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: 0.2rem 0;
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  min-width: 0;
+}
+.lane-strip-cell {
+  min-height: 2.5rem;
+  align-items: center;
+  padding-top: 0.6rem;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  cursor: pointer;
+  opacity: 0.7;
+}
+.lane-strip-cell:hover,
+.lane-strip:hover:not(:disabled) {
+  border-color: var(--accent);
+  opacity: 1;
+}
+
+/* ---------------------------------------------------------------- show differences */
+
+.diff-toggle {
+  margin-right: 0.25rem;
+}
+.diff-picker {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+  color: var(--muted);
+}
+.diff-picker select {
+  padding: 0.1rem 0.3rem;
+  font-size: 0.82rem;
+}
+.diff-text {
+  white-space: pre-wrap;
+}
+.diff-add {
+  background: color-mix(in srgb, var(--good) 18%, transparent);
+  border-radius: 3px;
+}
+.diff-del {
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  border-radius: 3px;
+}
+.diff-note {
+  margin-top: 0.4rem;
+}
+
+/* ---------------------------------------------------------------- add to suite */
+
+.prompt-actions {
+  flex: none;
+}
+.add-to-suite {
+  position: relative;
+}
+.add-to-suite-btn {
+  padding: 0.1rem 0.5rem;
+  font-size: 0.78rem;
+  color: var(--accent);
+  border-color: transparent;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.round:hover .add-to-suite-btn,
+.add-to-suite-btn:focus-visible,
+.add-to-suite-btn[aria-expanded='true'],
+.add-to-suite-btn.done {
+  opacity: 1;
+}
+.add-to-suite-btn.done {
+  color: var(--good);
+}
+.suite-popover {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 6;
+  min-width: 220px;
+  max-height: 320px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 0.3rem;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 8px 28px rgb(0 0 0 / 0.16);
+}
+.suite-popover-head,
+.suite-popover-status {
+  padding: 0.25rem 0.5rem;
+}
+.suite-popover-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  border: none;
+  background: transparent;
+  text-align: left;
+  padding: 0.35rem 0.5rem;
+  font-size: 0.85rem;
+  border-radius: 6px;
+}
+.suite-popover-item:hover:not(:disabled) {
+  background: var(--accent-soft);
+}
+.suite-popover-new {
+  color: var(--accent);
+  border-top: 1px solid var(--border);
+  border-radius: 0 0 6px 6px;
+  margin-top: 0.2rem;
+}
+
+/* ---------------------------------------------------------------- shortcuts */
+
+.shortcuts-btn {
+  color: var(--muted);
+  border-color: var(--border);
+  border-radius: 999px;
+  min-width: 1.6rem;
+}
+.shortcut-sheet {
+  width: min(520px, 100%);
+}
+.shortcut-sheet h3 {
+  margin: 0;
+}
+.shortcut-group dl {
+  margin: 0.4rem 0 0;
+}
+.shortcut-row {
+  display: grid;
+  grid-template-columns: 9rem 1fr;
+  gap: 0.75rem;
+  padding: 0.25rem 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.86rem;
+}
+.shortcut-row dt {
+  white-space: nowrap;
+}
+.shortcut-row dd {
+  margin: 0;
+}
+kbd {
+  display: inline-block;
+  min-width: 1.4em;
+  padding: 0.05em 0.4em;
+  border: 1px solid var(--border);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8em;
+  text-align: center;
 }

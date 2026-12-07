@@ -14,6 +14,17 @@ sent to a cloud service.
   The chips under the text box set each column's profile: switch one at any time, mid-chat, and the new model
   receives that column's full history (like switching models in a chat app). **+ Add column** adds another and ✕
   removes one.
+- **Answer actions.** Hover an answer for **Copy**, **↻ Retry** (re-runs only that column for the latest prompt,
+  with the same history) and, when the answer was cut off at the max-token limit, **Continue** (retries it once
+  with double the max tokens; the column's settings are left alone, and the answer records the limit it used).
+- **Column controls.** On each column header: **⤢ Maximize** shrinks the other columns to narrow strips (click
+  again, or a strip, to restore); **– Hide** collapses that column to a strip while it keeps answering (click the
+  strip to show it again). Drag a header to reorder the columns; the chips follow.
+- **Show differences.** A toolbar toggle highlights word-level additions and removals between two columns, as plain
+  text. With more than two visible columns, pick which pair to compare (*Diff A vs B*).
+- **Prompt recall and add to suite.** ↑ / ↓ in an empty text box (or with the caret at the start / end) steps
+  through the prompts you sent this session (kept in memory only). **＋ Suite** on any prompt row appends it to a
+  test suite, or starts a new one.
 - **Profiles.** A profile is a saved model plus its settings (system prompt, temperature, top-p, max tokens,
   context window, thinking cap). Manage them in the **Profiles** tab: create, duplicate, delete, and *Use in
   Compare*. The built-in **Default** profile has no fixed model, so a column using it picks its model from the chip.
@@ -43,6 +54,20 @@ sent to a cloud service.
   (load → answer → unload) when they don't. You can also force either mode in the sidebar's **Run** section.
 - **Model library.** The sidebar lists every model found with its quantization, size, load state and an
   **Unload** button.
+
+### Keyboard shortcuts
+
+Press **?** in the app for this cheat sheet. Single-key shortcuts are ignored while you type in a text field.
+
+| Keys | Action |
+| --- | --- |
+| `Esc` | Stop the running Compare round or suite run (also closes the cheat sheet) |
+| `Enter` / `⌘/Ctrl+Enter` | Send (`Shift+Enter` for a new line) |
+| `↑` / `↓` | Recall prompts sent this session |
+| `⌘/Ctrl+/` | Toggle Advanced stats |
+| `1`–`9`, `0` | While judging a suite run: pick Model N, or mark a tie |
+| `J` / `K` (or `←` / `→`) | While judging: previous / next prompt |
+| `?` | Show the shortcuts cheat sheet |
 
 ## Requirements
 
@@ -158,9 +183,10 @@ web/src/           React UI
   App.tsx          layout, lanes (columns), profiles, tabs
   lanes.ts         lane helpers: snapshots, settings diffs, labels
   runner.ts        parallel / sequential orchestration, per-lane history
+  useShortcuts.ts  window-level keyboard shortcuts + the cheat-sheet list
   suites.ts        scorecard + standings maths
   components/      CompareView, LaneChips, SettingsPanel, SettingsFields, ProfilesView, HistoryView,
-                   ModelLibrary, SuitesView, Scorecard, ChangeMarker, …
+                   ModelLibrary, SuitesView, Scorecard, ChangeMarker, AddToSuite, ShortcutsOverlay, …
 ```
 
 ## License

@@ -1,14 +1,25 @@
-import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type Dispatch,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type MutableRefObject,
+  type SetStateAction,
+} from 'react';
 import { api } from '../api';
 import { defaultChatName, laneLabel, snapshotOf } from '../lanes';
-import { applyPatch, emptyAnswer, historyFor, runRound, type Target, type UpdateAnswer } from '../runner';
-import type { Answer, ChatState, ConcreteMode, Lane, ModelInfo, Profile, SavedTurn, Snapshot } from '../types';
-import { fmtBytes, LETTERS } from '../util';
-import { AnswerCell } from './AnswerCell';
+import { applyPatch, budgetOf, emptyAnswer, historyFor, launchCombos, runOne, runRound, type Target, type UpdateAnswer } from '../runner';
+import type { Answer, ChatState, ConcreteMode, Lane, ModelInfo, Profile, ProfileSettings, SavedTurn, Snapshot } from '../types';
+import { useShortcuts } from '../useShortcuts';
+import { fmtBytes, isFinished, LETTERS } from '../util';
+import { AddToSuite } from './AddToSuite';
+import { AnswerCell, type AnswerExtras } from './AnswerCell';
 import { ChangeMarker } from './ChangeMarker';
 import { ExportMenu } from './ExportMenu';
 import { LaneChips } from './LaneChips';
-import { ColumnHeaders, RoundView } from './RoundView';
+import { ColumnHeaders, gridTracks, RoundView } from './RoundView';
 
 interface Props {
   chat: ChatState;
@@ -21,6 +32,10 @@ interface Props {
   hideThinking: boolean;
   busy: boolean;
   setBusy: (busy: boolean) => void;
+  /** Shared with the suite runner so Esc can stop whichever run is going. */
+  abortRef: MutableRefObject<AbortController | null>;
+  /** True while the Compare tab is visible (enables its shortcuts). */
+  active: boolean;
   onRunFinished: () => void;
   onNewChat: () => void;
   selectedLaneId: string | null;
@@ -32,6 +47,11 @@ interface Props {
   onSaved: () => void;
   notice: string | null;
   onDismissNotice: () => void;
+  /** Prompts sent this session, oldest first (for ↑ / ↓ recall). */
+  sentPrompts: string[];
+  onPromptSent: (prompt: string) => void;
+  /** A prompt was added to a test suite. */
+  onSuitesChanged: () => void;
 }
 
 /** A lane's answered turns in this chat, in the saved-chat format. */
@@ -59,11 +79,60 @@ const BOTTOM_SLACK = 40;
 
 export function CompareView(props: Props) {
   const { chat, setChat, models, modelList, profiles, mode, advanced, hideThinking, busy, setBusy, onRunFinished, onNewChat } = props;
-  const { selectedLaneId, onSelectLane, onSaved, notice, onDismissNotice } = props;
+  const { selectedLaneId, onSelectLane, onSaved, notice, onDismissNotice, abortRef, active, sentPrompts } = props;
   const [input, setInput] = useState('');
   const [flash, setFlash] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
+  /** True while this view (not the suite runner) owns the running request. */
+  const [running, setRunning] = useState(false);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  // Column layout: one maximized lane and/or hidden lanes, shown as narrow strips.
+  const [maximizedId, setMaximizedId] = useState<string | null>(null);
+  const [hiddenIds, setHiddenIds] = useState<ReadonlySet<string>>(new Set());
+  const laneIds = chat.lanes.map((l) => l.id);
+  const maximized = maximizedId && laneIds.includes(maximizedId) ? maximizedId : null;
+  const collapsed = new Set(laneIds.filter((id) => (maximized ? id !== maximized : hiddenIds.has(id))));
+  const visibleIds = laneIds.filter((id) => !collapsed.has(id));
+
+  const expand = (id: string) => {
+    setMaximizedId(null);
+    setHiddenIds((s) => {
+      const next = new Set(s);
+      next.delete(id);
+      return next;
+    });
+  };
+  const hide = (id: string) => setHiddenIds((s) => new Set(s).add(id));
+  const moveLane = (from: string, to: string) =>
+    setChat((c) => {
+      const lanes = [...c.lanes];
+      const fi = lanes.findIndex((l) => l.id === from);
+      const ti = lanes.findIndex((l) => l.id === to);
+      if (fi < 0 || ti < 0) return c;
+      const [moved] = lanes.splice(fi, 1);
+      lanes.splice(ti, 0, moved);
+      return { ...c, lanes };
+    });
+
+  // Show differences: two visible lanes, picked when more than two are visible.
+  const [showDiff, setShowDiff] = useState(false);
+  const [diffPick, setDiffPick] = useState<[string, string] | null>(null);
+  const diffPair: [string, string] | null =
+    visibleIds.length < 2
+      ? null
+      : visibleIds.length === 2
+        ? [visibleIds[0], visibleIds[1]]
+        : diffPick && diffPick[0] !== diffPick[1] && diffPick.every((id) => visibleIds.includes(id))
+          ? diffPick
+          : [visibleIds[0], visibleIds[1]];
+  const diffOn = showDiff && !!diffPair;
+  const letterOf = (id: string) => LETTERS[laneIds.indexOf(id)] ?? '?';
+
+  // ↑ / ↓ prompt recall: index into sentPrompts, or null while editing the draft.
+  const recallIdx = useRef<number | null>(null);
+  const recallDraft = useRef('');
+  const pendingCaret = useRef<'start' | 'end' | null>(null);
 
   // Auto-follow: on while the user is at the bottom; off as soon as they scroll up.
   const follow = useRef(true);
@@ -152,9 +221,17 @@ export function CompareView(props: Props) {
 
     setChat((c) => ({ ...c, turns: [...c.turns, { prompt, mode, answers }] }));
     setInput('');
+    recallIdx.current = null;
+    props.onPromptSent(prompt);
     setFollow(true); // sending is a deliberate action: show the new round
 
-    const update: UpdateAnswer = (id, patch) =>
+    await track((signal) => runRound(targets, mode, signal, updaterFor(turnIndex)));
+  }
+
+  /** Patches answers of one turn; ignores updates after the chat was reset. */
+  const updaterFor =
+    (turnIndex: number): UpdateAnswer =>
+    (id, patch) =>
       setChat((c) => {
         const turn = c.turns[turnIndex];
         if (!turn) return c; // chat was reset
@@ -163,16 +240,109 @@ export function CompareView(props: Props) {
         return { ...c, turns };
       });
 
+  /** Run something with the app's busy flag and a Stop-able abort controller. */
+  async function track(fn: (signal: AbortSignal) => Promise<void>) {
     const ctrl = new AbortController();
     abortRef.current = ctrl;
+    setRunning(true);
     setBusy(true);
     try {
-      await runRound(targets, mode, ctrl.signal, update);
+      await fn(ctrl.signal);
     } finally {
       abortRef.current = null;
+      setRunning(false);
       setBusy(false);
       onRunFinished();
     }
+  }
+
+  /**
+   * Re-run one lane for the latest turn with the same history. `doubleTokens`
+   * (Continue) doubles the cut-off answer's max tokens for this answer only; the
+   * lane's draft settings are left alone.
+   */
+  async function rerun(laneId: string, doubleTokens: boolean) {
+    const turnIndex = chat.turns.length - 1;
+    const turn = chat.turns[turnIndex];
+    const lane = chat.lanes.find((l) => l.id === laneId);
+    if (busy || !turn || !lane || !models.has(lane.modelId)) return;
+    const prev = turn.answers[laneId];
+    const settings: ProfileSettings = doubleTokens
+      ? { ...lane.settings, maxTokens: (prev?.stats?.maxTokens ?? prev?.snapshot?.settings.maxTokens ?? lane.settings.maxTokens) * 2 }
+      : { ...lane.settings };
+    const target: Target = {
+      key: laneId,
+      modelId: lane.modelId,
+      settings,
+      messages: [...historyFor(lane, chat.turns.slice(0, turnIndex)), { role: 'user', content: turn.prompt }],
+    };
+    const snapshot: Snapshot = { ...snapshotOf(lane, profiles, models), settings: { ...settings } };
+    updaterFor(turnIndex)(laneId, () => ({ ...emptyAnswer(), stats: undefined, error: undefined, restarting: false, snapshot }));
+
+    await track(async (signal) => {
+      if (mode === 'sequential') {
+        await runOne(target, true, signal, updaterFor(turnIndex));
+        return;
+      }
+      // Parallel: keep every lane's process (as in a normal round), then run this one alongside.
+      const items = chat.lanes.filter((l) => models.has(l.modelId)).map((l) => (l.id === laneId ? { modelId: l.modelId, settings } : l));
+      const combos = launchCombos(items);
+      await api.unload({ except: combos }).catch(() => {});
+      const hint =
+        budgetOf(settings.thinking) === null
+          ? (combos.find((c) => c.modelId === lane.modelId && c.ctxSize === settings.ctxSize)?.reasoningBudget ?? undefined)
+          : undefined;
+      await runOne(target, false, signal, updaterFor(turnIndex), hint);
+    });
+  }
+
+  // ⌘/Ctrl+Enter sends from anywhere on the Compare tab.
+  useShortcuts([{ keys: ['Enter'], mod: true, allowInInput: true, enabled: active, run: () => void send() }]);
+
+  // Put the caret where recall wants it once the recalled text is rendered.
+  useLayoutEffect(() => {
+    const el = inputRef.current;
+    if (!el || !pendingCaret.current) return;
+    const pos = pendingCaret.current === 'start' ? 0 : el.value.length;
+    el.setSelectionRange(pos, pos);
+    pendingCaret.current = null;
+  }, [input]);
+
+  /** ↑ / ↓ through prompts sent this session. Returns true if the key was used. */
+  function recall(e: ReactKeyboardEvent<HTMLTextAreaElement>): boolean {
+    if (e.shiftKey || e.altKey || e.metaKey || e.ctrlKey || sentPrompts.length === 0) return false;
+    const el = e.currentTarget;
+    const caret = el.selectionStart;
+    const collapsedCaret = caret === el.selectionEnd;
+    // An unedited recalled prompt navigates from anywhere on its first / last line,
+    // so a one-line prompt needs a single key press per step.
+    const unedited = recallIdx.current !== null && el.value === sentPrompts[recallIdx.current];
+    const atStart = el.value === '' || (collapsedCaret && (caret === 0 || (unedited && !el.value.slice(0, caret).includes('\n'))));
+    const atEnd = el.value === '' || (collapsedCaret && (caret === el.value.length || (unedited && !el.value.slice(caret).includes('\n'))));
+    if (e.key === 'ArrowUp') {
+      if (!atStart) return false;
+      const cur = recallIdx.current;
+      if (cur === null) recallDraft.current = input;
+      const next = cur === null ? sentPrompts.length - 1 : Math.max(0, cur - 1);
+      recallIdx.current = next;
+      pendingCaret.current = 'start';
+      setInput(sentPrompts[next]);
+      return true;
+    }
+    if (e.key === 'ArrowDown') {
+      const cur = recallIdx.current;
+      if (cur === null || !atEnd) return false;
+      pendingCaret.current = 'end';
+      if (cur >= sentPrompts.length - 1) {
+        recallIdx.current = null;
+        setInput(recallDraft.current);
+      } else {
+        recallIdx.current = cur + 1;
+        setInput(sentPrompts[cur + 1]);
+      }
+      return true;
+    }
+    return false;
   }
 
   async function saveLane(lane: Lane) {
@@ -204,6 +374,7 @@ export function CompareView(props: Props) {
   const labels = chat.lanes.map((lane, i) => {
     const m = models.get(lane.modelId);
     const canSave = ownSavedTurns(lane, chat).length > 0;
+    const isMax = maximized === lane.id;
     return {
       key: lane.id,
       badge: LETTERS[i],
@@ -211,18 +382,64 @@ export function CompareView(props: Props) {
       subtitle: m ? [m.quant, fmtBytes(m.sizeBytes)].filter(Boolean).join(' · ') : 'model not found',
       selected: lane.id === selectedLaneId,
       onClick: () => onSelectLane(lane.id),
+      collapsed: collapsed.has(lane.id),
+      collapsedHint: maximized ? 'another column is maximized' : 'hidden, still answering',
+      onExpand: () => expand(lane.id),
       actions: (
-        <button
-          className="ghost small icon-btn"
-          disabled={busy || !canSave}
-          title={canSave ? 'Save this column’s chat to History' : lane.seed ? 'Nothing new to save yet' : 'Nothing to save yet'}
-          onClick={() => void saveLane(lane)}
-        >
-          💾
-        </button>
+        <div className="row lane-controls">
+          <button
+            className={`ghost small icon-btn lane-maximize ${isMax ? 'active' : ''}`}
+            disabled={chat.lanes.length < 2}
+            title={isMax ? 'Restore all columns' : 'Maximize this column'}
+            aria-pressed={isMax}
+            onClick={() => setMaximizedId(isMax ? null : lane.id)}
+          >
+            {isMax ? '⤡' : '⤢'}
+          </button>
+          <button
+            className="ghost small icon-btn lane-hide"
+            disabled={visibleIds.length < 2}
+            title="Hide this column (it still answers; click its strip to show it)"
+            onClick={() => hide(lane.id)}
+          >
+            –
+          </button>
+          <button
+            className="ghost small icon-btn"
+            disabled={busy || !canSave}
+            title={canSave ? 'Save this column’s chat to History' : lane.seed ? 'Nothing new to save yet' : 'Nothing to save yet'}
+            onClick={() => void saveLane(lane)}
+          >
+            💾
+          </button>
+        </div>
       ),
     };
   });
+
+  /** Hover actions (and the diff view) for one lane's answer in turn `i`. */
+  const extrasFor = (i: number, laneId: string): AnswerExtras => {
+    const turn = chat.turns[i];
+    const latest = i === chat.turns.length - 1;
+    const lane = chat.lanes.find((l) => l.id === laneId);
+    const canRun = latest && !!lane && models.has(lane.modelId) && !!turn.answers[laneId];
+    let diff: AnswerExtras['diff'];
+    if (diffOn && diffPair!.includes(laneId)) {
+      const otherId = diffPair![0] === laneId ? diffPair![1] : diffPair![0];
+      const mine = turn.answers[laneId];
+      const other = turn.answers[otherId];
+      if (isFinished(mine) && isFinished(other) && other!.content) {
+        diff = { other: other!.content, side: diffPair![0] === laneId ? 'old' : 'new', otherLabel: `column ${letterOf(otherId)}` };
+      }
+    }
+    return {
+      showActions: true,
+      onRetry: canRun ? () => void rerun(laneId, false) : undefined,
+      onContinue: canRun ? () => void rerun(laneId, true) : undefined,
+      actionsDisabled: busy,
+      diff,
+    };
+  };
   const anySeed = chat.lanes.some((l) => l.seed);
 
   return (
@@ -234,6 +451,39 @@ export function CompareView(props: Props) {
             : 'No columns'}
         </span>
         <div className="spacer" />
+        {chat.lanes.length >= 2 && (
+          <label
+            className="check inline small diff-toggle"
+            title={
+              visibleIds.length < 2
+                ? 'Needs two visible columns'
+                : 'Highlight word-level differences between two columns (plain text instead of Markdown)'
+            }
+          >
+            <input type="checkbox" checked={diffOn} disabled={visibleIds.length < 2} onChange={(e) => setShowDiff(e.target.checked)} />
+            <span>Show differences</span>
+          </label>
+        )}
+        {diffOn && visibleIds.length > 2 && (
+          <span className="diff-picker small">
+            Diff
+            <select className="diff-pick-a" value={diffPair![0]} onChange={(e) => setDiffPick([e.target.value, diffPair![1]])}>
+              {visibleIds.map((id) => (
+                <option key={id} value={id} disabled={id === diffPair![1]}>
+                  {letterOf(id)}
+                </option>
+              ))}
+            </select>
+            vs
+            <select className="diff-pick-b" value={diffPair![1]} onChange={(e) => setDiffPick([diffPair![0], e.target.value])}>
+              {visibleIds.map((id) => (
+                <option key={id} value={id} disabled={id === diffPair![0]}>
+                  {letterOf(id)}
+                </option>
+              ))}
+            </select>
+          </span>
+        )}
         <ExportMenu
           filename="comparison"
           disabled={chat.turns.length === 0 || busy}
@@ -271,39 +521,48 @@ export function CompareView(props: Props) {
         </div>
       ) : (
         <>
-          <ColumnHeaders labels={labels} />
+          <ColumnHeaders labels={labels} onReorder={moveLane} />
           <div className="scroll-wrap">
             <div className="scroll" ref={scrollRef} tabIndex={-1}>
               {anySeed && (
                 <section className="round seed-row">
-                  <div className="grid" style={{ ['--cols' as string]: order.length }}>
-                    {chat.lanes.map((lane) => (
-                      <div key={lane.id} className="cell">
-                        {lane.seed && (
-                          <details className="seed-block">
-                            <summary>
-                              From saved chat “{lane.seed.name}” ({lane.seed.turns.length} turn{lane.seed.turns.length === 1 ? '' : 's'})
-                            </summary>
-                            {lane.seed.turns.map((t, i) => (
-                              <div key={i} className="seed-turn">
-                                <ChangeMarker prev={lane.seed!.turns[i - 1]?.snapshot} next={t.snapshot} />
-                                <div className="prompt">
-                                  <div className="prompt-text">{t.prompt}</div>
+                  <div className="grid" style={{ gridTemplateColumns: gridTracks(order.map((id) => collapsed.has(id))) }}>
+                    {chat.lanes.map((lane) =>
+                      collapsed.has(lane.id) ? (
+                        <div
+                          key={lane.id}
+                          className="cell lane-strip-cell"
+                          title="Collapsed column: click to show it"
+                          onClick={() => expand(lane.id)}
+                        />
+                      ) : (
+                        <div key={lane.id} className="cell">
+                          {lane.seed && (
+                            <details className="seed-block">
+                              <summary>
+                                From saved chat “{lane.seed.name}” ({lane.seed.turns.length} turn{lane.seed.turns.length === 1 ? '' : 's'})
+                              </summary>
+                              {lane.seed.turns.map((t, i) => (
+                                <div key={i} className="seed-turn">
+                                  <ChangeMarker prev={lane.seed!.turns[i - 1]?.snapshot} next={t.snapshot} />
+                                  <div className="prompt">
+                                    <div className="prompt-text">{t.prompt}</div>
+                                  </div>
+                                  <AnswerCell
+                                    answer={savedAnswer(t)}
+                                    mode={t.mode ?? 'sequential'}
+                                    advanced={advanced}
+                                    hideIdentity={false}
+                                    hideThinking={hideThinking}
+                                    bests={{}}
+                                  />
                                 </div>
-                                <AnswerCell
-                                  answer={savedAnswer(t)}
-                                  mode={t.mode ?? 'sequential'}
-                                  advanced={advanced}
-                                  hideIdentity={false}
-                                  hideThinking={hideThinking}
-                                  bests={{}}
-                                />
-                              </div>
-                            ))}
-                          </details>
-                        )}
-                      </div>
-                    ))}
+                              ))}
+                            </details>
+                          )}
+                        </div>
+                      ),
+                    )}
                   </div>
                 </section>
               )}
@@ -331,6 +590,10 @@ export function CompareView(props: Props) {
                     const snap = turn.answers[laneId]?.snapshot;
                     return lane && snap ? <ChangeMarker prev={previousSnapshot(lane, chat, i)} next={snap} /> : null;
                   }}
+                  extras={(laneId) => extrasFor(i, laneId)}
+                  collapsed={collapsed}
+                  onExpand={expand}
+                  promptActions={<AddToSuite prompt={turn.prompt} onAdded={props.onSuitesChanged} />}
                 />
               ))}
             </div>
@@ -346,11 +609,20 @@ export function CompareView(props: Props) {
       <div className="composer-area">
         <div className="composer">
           <textarea
+            ref={inputRef}
             rows={2}
             value={input}
-            placeholder={chat.lanes.length ? 'Send a prompt to every column…  (Enter to send, Shift+Enter for a new line)' : 'Add a column first'}
+            placeholder={
+              chat.lanes.length
+                ? 'Send a prompt to every column…  (Enter to send, Shift+Enter for a new line, ↑ for earlier prompts)'
+                : 'Add a column first'
+            }
             onChange={(e) => setInput(e.target.value)}
             onKeyDown={(e) => {
+              if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && recall(e)) {
+                e.preventDefault();
+                return;
+              }
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
                 void send();
@@ -358,7 +630,7 @@ export function CompareView(props: Props) {
             }}
             disabled={chat.lanes.length === 0}
           />
-          {busy && abortRef.current ? (
+          {busy && running ? (
             <button className="danger" onClick={() => abortRef.current?.abort()}>
               Stop
             </button>

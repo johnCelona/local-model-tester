@@ -1,14 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
 import { CompareView } from './components/CompareView';
 import { HistoryView } from './components/HistoryView';
 import { ModelLibrary } from './components/ModelLibrary';
 import { ProfilesView } from './components/ProfilesView';
 import { RunPanel, SettingsPanel } from './components/SettingsPanel';
+import { ShortcutsOverlay } from './components/ShortcutsOverlay';
 import { SuitesView, type Contestant } from './components/SuitesView';
 import { DEFAULT_SETTINGS, laneFor, modelName, newId, pickSettings, settingsEqual, snapshotOf } from './lanes';
 import { combosBytes, effectiveMode, launchCombos } from './runner';
 import { DEFAULT_PROFILE_ID, type ChatState, type Lane, type ModelInfo, type Prefs, type Profile, type ProfileSettings, type SavedChat, type SystemInfo } from './types';
+import { useShortcuts } from './useShortcuts';
 import { fmtBytes, LETTERS, useStored } from './util';
 
 type Tab = 'compare' | 'suites' | 'profiles' | 'history';
@@ -72,6 +74,25 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [historyVersion, setHistoryVersion] = useState(0);
+  const [suitesVersion, setSuitesVersion] = useState(0);
+  /** Prompts sent in Compare this session (memory only), for ↑ / ↓ recall. */
+  const [sentPrompts, setSentPrompts] = useState<string[]>([]);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  /** The running Compare round or suite run (only one runs at a time). */
+  const abortRef = useRef<AbortController | null>(null);
+
+  useShortcuts([
+    {
+      keys: ['Escape'],
+      allowInInput: true,
+      run: () => {
+        if (showShortcuts) setShowShortcuts(false);
+        else abortRef.current?.abort();
+      },
+    },
+    { keys: ['/'], mod: true, allowInInput: true, run: () => setAdvanced((a) => !a) },
+    { keys: ['?'], run: () => setShowShortcuts((v) => !v) },
+  ]);
 
   const modelMap = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
   const defaultProfile = profiles.find((p) => p.id === DEFAULT_PROFILE_ID);
@@ -323,7 +344,11 @@ export default function App() {
           <input type="checkbox" checked={advanced} onChange={(e) => setAdvanced(e.target.checked)} />
           <span>Advanced stats</span>
         </label>
+        <button className="ghost small icon-btn shortcuts-btn" title="Keyboard shortcuts (?)" onClick={() => setShowShortcuts(true)}>
+          ?
+        </button>
       </header>
+      {showShortcuts && <ShortcutsOverlay onClose={() => setShowShortcuts(false)} />}
 
       <aside className="sidebar">
         {loadError && <pre className="error">{loadError}</pre>}
@@ -384,6 +409,8 @@ export default function App() {
             hideThinking={prefs.hideThinking}
             busy={busy}
             setBusy={setBusy}
+            abortRef={abortRef}
+            active={tab === 'compare' && !showShortcuts}
             onRunFinished={() => void refreshModels()}
             onNewChat={() => {
               setChat((c) => ({ lanes: c.lanes.map(({ seed: _seed, ...l }) => l), turns: [] }));
@@ -397,6 +424,9 @@ export default function App() {
             onSaved={() => setHistoryVersion((v) => v + 1)}
             notice={notice}
             onDismissNotice={() => setNotice(null)}
+            sentPrompts={sentPrompts}
+            onPromptSent={(p) => setSentPrompts((list) => (list.at(-1) === p ? list : [...list, p]))}
+            onSuitesChanged={() => setSuitesVersion((v) => v + 1)}
           />
         </div>
         <div hidden={tab !== 'suites'} className="tab-panel">
@@ -408,6 +438,9 @@ export default function App() {
             advanced={advanced}
             busy={busy}
             setBusy={setBusy}
+            abortRef={abortRef}
+            active={tab === 'suites' && !showShortcuts}
+            version={suitesVersion}
             onRunFinished={() => void refreshModels()}
           />
         </div>

@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState, type MutableRefObject } from 'react';
 import { api } from '../api';
 import { applyPatch, emptyAnswer, runOne, runRound, type Target, type UpdateAnswer } from '../runner';
 import { contestantLabel, describeResult, standings, summarize, type SuiteRunItem } from '../suites';
 import type { ConcreteMode, ModelInfo, Snapshot, Suite, SuiteResult } from '../types';
+import { useShortcuts } from '../useShortcuts';
 import { fmtBytes, isFinished, LETTERS, shuffle, useStored } from '../util';
 import { ExportMenu } from './ExportMenu';
 import { ColumnHeaders, RoundView } from './RoundView';
@@ -24,6 +25,12 @@ interface Props {
   advanced: boolean;
   busy: boolean;
   setBusy: (busy: boolean) => void;
+  /** Shared with Compare so Esc can stop whichever run is going. */
+  abortRef: MutableRefObject<AbortController | null>;
+  /** True while the Test suites tab is visible (enables judging shortcuts). */
+  active: boolean;
+  /** Bumped when suites change elsewhere (e.g. a Compare prompt was added to one). */
+  version: number;
   onRunFinished: () => void;
 }
 
@@ -42,7 +49,8 @@ interface SuiteRun {
   saved: boolean;
 }
 
-export function SuitesView({ models, contestants: laneContestants, mode, hideThinking, advanced, busy, setBusy, onRunFinished }: Props) {
+export function SuitesView(props: Props) {
+  const { models, contestants: laneContestants, mode, hideThinking, advanced, busy, setBusy, abortRef, active, version, onRunFinished } = props;
   const [suites, setSuites] = useState<Suite[]>([]);
   const [results, setResults] = useState<SuiteResult[]>([]);
   const [selectedId, setSelectedId] = useState('');
@@ -51,7 +59,8 @@ export function SuitesView({ models, contestants: laneContestants, mode, hideThi
   const [hideNames, setHideNames] = useStored('arena.suite.hideNames', true);
   const [run, setRun] = useState<SuiteRun | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
+  /** True while this view (not Compare) owns the running request. */
+  const [running, setRunning] = useState(false);
 
   const suite = suites.find((s) => s.id === selectedId);
   const snapOf = (id: string) => run?.contestants.find((c) => c.id === id)?.snapshot;
@@ -73,7 +82,7 @@ export function SuitesView({ models, contestants: laneContestants, mode, hideThi
   };
   useEffect(() => {
     void reload();
-  }, []);
+  }, [version]);
 
   const resultsBySuite = useMemo(() => {
     const map = new Map<string, SuiteResult[]>();
@@ -118,6 +127,7 @@ export function SuitesView({ models, contestants: laneContestants, mode, hideThi
 
     const ctrl = new AbortController();
     abortRef.current = ctrl;
+    setRunning(true);
     setBusy(true);
     try {
       if (mode === 'parallel') {
@@ -140,6 +150,7 @@ export function SuitesView({ models, contestants: laneContestants, mode, hideThi
       }
     } finally {
       abortRef.current = null;
+      setRunning(false);
       setBusy(false);
       onRunFinished();
       // Without judging there is nothing left to do: go straight to the scorecard.
@@ -176,6 +187,24 @@ export function SuitesView({ models, contestants: laneContestants, mode, hideThi
       .then(() => api.results().then(setResults))
       .catch((err) => setError(`Could not save the result: ${err instanceof Error ? err.message : err}`));
   }, [run?.showScorecard]);
+
+  // Judging shortcuts: 1–9 pick Model N, 0 ties, J/K or ←/→ move between prompts.
+  const judging = active && !!run && run.judge && !run.showScorecard;
+  const judgeItemDone = judging && run!.modelIds.every((id) => isFinished(run!.items[run!.current].answers[id]));
+  const go = (delta: number) => setRun((r) => (r ? { ...r, current: Math.min(r.items.length - 1, Math.max(0, r.current + delta)) } : r));
+  useShortcuts([
+    {
+      keys: ['1', '2', '3', '4', '5', '6', '7', '8', '9'],
+      enabled: judgeItemDone,
+      run: (e) => {
+        const id = run?.modelIds[Number(e.key) - 1];
+        if (id) pick(run!.current, id);
+      },
+    },
+    { keys: ['0'], enabled: judgeItemDone, run: () => pick(run!.current, null) },
+    { keys: ['j', 'ArrowLeft'], enabled: judging, run: () => go(-1) },
+    { keys: ['k', 'ArrowRight'], enabled: judging, run: () => go(1) },
+  ]);
 
   function backToSuites() {
     if (run && !run.saved && !confirm('Leave this run? Its answers will be discarded.')) return;
@@ -230,7 +259,7 @@ export function SuitesView({ models, contestants: laneContestants, mode, hideThi
             {finished}/{total} answers{run.judge ? ` · ${judgedCount}/${run.items.length} judged` : ''} · {run.mode}
           </span>
           <div className="spacer" />
-          {busy && abortRef.current && (
+          {busy && running && (
             <button className="danger small" onClick={() => abortRef.current?.abort()}>
               Stop
             </button>

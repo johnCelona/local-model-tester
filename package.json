@@ -17,6 +17,7 @@
     "typecheck": "tsc -p tsconfig.json && tsc -p tsconfig.server.json"
   },
   "dependencies": {
+    "diff": "^9.0.0",
     "express": "^5.3.0",
     "katex": "^0.19.1",
     "react": "^19.3.1",
