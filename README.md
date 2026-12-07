@@ -103,8 +103,8 @@ Press **?** in the app for this cheat sheet. Single-key shortcuts are ignored wh
 ## Quick start
 
 ```bash
-git clone <this repo>
-cd local-model-arena
+git clone https://github.com/johnCelona/local-model-tester.git
+cd local-model-tester
 npm install
 cp .env.example .env      # then set MODELS_DIR to the folder holding your .gguf files
 npm run dev
