@@ -23,8 +23,24 @@ export interface LoadInfo {
   meta: ModelMeta;
 }
 
+/** Settings that are fixed when llama-server starts; changing them means a restart. */
+export interface LaunchConfig {
+  ctxSize: number;
+  /** Max thinking tokens; -1 = unlimited. */
+  reasoningBudget: number;
+}
+
+/** A requested launch config. `reasoningBudget: null` means "any" (thinking is off for this request). */
+export interface LaunchRequest {
+  ctxSize: number;
+  reasoningBudget: number | null;
+}
+
+const BUDGET_MESSAGE = "\n\nI have thought about this enough. I'll give my final answer now.\n";
+
 interface Instance {
   model: ModelInfo;
+  launch: LaunchConfig;
   port: number;
   proc: ChildProcess | null;
   ready: Promise<LoadInfo>;
@@ -64,39 +80,64 @@ async function allocatePort(): Promise<number> {
 
 // ---------------------------------------------------------------- pid bookkeeping
 
-/** Remember child pids so a crash of this app doesn't leave models stuck in memory. */
+interface PidEntry {
+  pid: number;
+  /** pid of the app instance that started it (several instances may share the file). */
+  owner: number;
+  model: string;
+}
+
+const isAlive = (pid: number) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+function readPidFile(): PidEntry[] {
+  try {
+    const entries = JSON.parse(fs.readFileSync(PID_FILE, 'utf8'));
+    return Array.isArray(entries) ? entries : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Remember child pids so a crash of this app doesn't leave models stuck in memory.
+ * Entries from other live app instances are kept as they are.
+ */
 function savePids() {
-  const pids = [...instances.values()]
+  const mine: PidEntry[] = [...instances.values()]
     .filter((i) => i.proc?.pid && i.proc.exitCode === null)
-    .map((i) => ({ pid: i.proc!.pid, model: i.model.id }));
+    .map((i) => ({ pid: i.proc!.pid!, owner: process.pid, model: i.model.id }));
+  const others = readPidFile().filter((e) => e.owner !== process.pid && isAlive(e.pid));
   try {
     fs.mkdirSync(config.dataDir, { recursive: true });
-    fs.writeFileSync(PID_FILE, JSON.stringify(pids, null, 2));
+    fs.writeFileSync(PID_FILE, JSON.stringify([...others, ...mine], null, 2));
   } catch {
     // best effort
   }
 }
 
-/** Kill llama-server processes left over from a previous run that didn't shut down cleanly. */
+/**
+ * Kill llama-server processes left over from an app instance that crashed. Only
+ * true orphans are touched (their parent is gone, so they were re-parented to
+ * pid 1); models belonging to another running instance are left alone.
+ */
 export async function cleanupStaleProcesses(): Promise<number> {
   if (process.platform === 'win32') return 0;
-  let entries: { pid: number }[] = [];
-  try {
-    entries = JSON.parse(fs.readFileSync(PID_FILE, 'utf8'));
-  } catch {
-    return 0;
-  }
   let killed = 0;
-  for (const { pid } of entries) {
-    try {
-      process.kill(pid, 0);
-    } catch {
-      continue; // not running
-    }
-    const command = await new Promise<string>((resolve) =>
-      execFile('ps', ['-p', String(pid), '-o', 'comm='], (_err, out) => resolve(String(out ?? ''))),
+  for (const { pid } of readPidFile()) {
+    if (!isAlive(pid)) continue;
+    const info = await new Promise<string>((resolve) =>
+      execFile('ps', ['-p', String(pid), '-o', 'ppid=,comm='], (_err, out) => resolve(String(out ?? '').trim())),
     );
-    if (!command.includes('llama-server')) continue; // pid reused by something else
+    const [ppid, ...comm] = info.split(/\s+/);
+    if (!comm.join(' ').includes('llama-server')) continue; // pid reused by something else
+    if (ppid !== '1') continue; // its app is still running
     try {
       process.kill(pid, 'SIGTERM');
       killed++;
@@ -160,9 +201,10 @@ async function fetchMeta(port: number): Promise<ModelMeta> {
 
 // ---------------------------------------------------------------- lifecycle
 
-function start(model: ModelInfo): Instance {
+function start(model: ModelInfo, launch: LaunchConfig): Instance {
   const inst: Instance = {
     model,
+    launch,
     port: 0,
     proc: null,
     ready: null as unknown as Promise<LoadInfo>,
@@ -181,11 +223,16 @@ function start(model: ModelInfo): Instance {
         '--host', '127.0.0.1',
         '--port', String(inst.port),
         '-ngl', config.gpuLayers,
-        '-c', String(config.ctxSize),
+        '-c', String(launch.ctxSize),
         '--parallel', '1',
         '--reasoning-format', 'deepseek',
         '--alias', model.id,
       ];
+      if (launch.reasoningBudget >= 0) {
+        // When the budget runs out, llama.cpp injects this message and closes the thinking block,
+        // so a model that is going in circles is forced to answer.
+        args.push('--reasoning-budget', String(launch.reasoningBudget), '--reasoning-budget-message', BUDGET_MESSAGE);
+      }
       const proc = spawn(config.llamaServerBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
       inst.proc = proc;
     } finally {
@@ -265,21 +312,35 @@ function stop(inst: Instance): Promise<void> {
  */
 export async function ensureLoaded(
   model: ModelInfo,
+  request: LaunchRequest,
   opts: { exclusive?: boolean } = {},
-): Promise<LoadInfo & { cold: boolean }> {
+): Promise<LoadInfo & { cold: boolean; launch: LaunchConfig }> {
   if (opts.exclusive) await unloadExcept([model.id]);
   const existing = instances.get(model.id);
-  if (existing) {
+  if (existing && matches(existing.launch, request)) {
     const wasReady = existing.isReady;
     const info = await existing.ready;
-    return { ...info, cold: !wasReady };
+    return { ...info, cold: !wasReady, launch: existing.launch };
   }
-  const info = await start(model).ready;
-  return { ...info, cold: true };
+  if (existing) await stop(existing); // launch settings changed: restart with the new ones
+  const launch: LaunchConfig = { ctxSize: request.ctxSize, reasoningBudget: request.reasoningBudget ?? -1 };
+  const info = await start(model, launch).ready;
+  return { ...info, cold: true, launch };
 }
 
-export function isLoaded(id: string): boolean {
-  return instances.get(id)?.isReady ?? false;
+function matches(running: LaunchConfig, request: LaunchRequest): boolean {
+  return (
+    running.ctxSize === request.ctxSize &&
+    (request.reasoningBudget === null || running.reasoningBudget === request.reasoningBudget)
+  );
+}
+
+/** 'ready' if loaded with compatible settings, 'restart' if loaded with different ones, else 'cold'. */
+export function loadState(id: string, request: LaunchRequest): 'ready' | 'restart' | 'cold' {
+  const inst = instances.get(id);
+  if (!inst) return 'cold';
+  if (!matches(inst.launch, request)) return 'restart';
+  return inst.isReady ? 'ready' : 'cold';
 }
 
 export async function unload(ids: string[]): Promise<void> {

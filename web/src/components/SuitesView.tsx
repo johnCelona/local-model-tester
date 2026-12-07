@@ -1,0 +1,463 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { api } from '../api';
+import { applyPatch, emptyAnswer, runOne, runRound, type UpdateAnswer } from '../runner';
+import { describeResult, standings, summarize, type SuiteRunItem } from '../suites';
+import type { ConcreteMode, ModelInfo, Settings, Suite, SuiteResult } from '../types';
+import { fmtBytes, isFinished, LETTERS, shuffle, useStored } from '../util';
+import { ExportMenu } from './ExportMenu';
+import { ColumnHeaders, RoundView } from './RoundView';
+import { Scorecard } from './Scorecard';
+import { SuiteEditor } from './SuiteEditor';
+
+interface Props {
+  models: Map<string, ModelInfo>;
+  selected: string[];
+  settings: Settings;
+  mode: ConcreteMode;
+  advanced: boolean;
+  busy: boolean;
+  setBusy: (busy: boolean) => void;
+  onRunFinished: () => void;
+}
+
+interface SuiteRun {
+  suite: Suite;
+  modelIds: string[];
+  mode: ConcreteMode;
+  judge: boolean;
+  hideNames: boolean;
+  items: SuiteRunItem[];
+  current: number;
+  showScorecard: boolean;
+  saved: boolean;
+}
+
+export function SuitesView({ models, selected, settings, mode, advanced, busy, setBusy, onRunFinished }: Props) {
+  const [suites, setSuites] = useState<Suite[]>([]);
+  const [results, setResults] = useState<SuiteResult[]>([]);
+  const [selectedId, setSelectedId] = useState('');
+  const [editing, setEditing] = useState<{ suite: Suite | null } | null>(null);
+  const [judge, setJudge] = useStored('arena.suite.judge', true);
+  const [hideNames, setHideNames] = useStored('arena.suite.hideNames', true);
+  const [run, setRun] = useState<SuiteRun | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const suite = suites.find((s) => s.id === selectedId);
+  const nameOf = (id: string) => models.get(id)?.name ?? id.split('/').pop() ?? id;
+
+  const reload = async (preferId?: string) => {
+    try {
+      const [list, res] = await Promise.all([api.suites(), api.results()]);
+      setSuites(list);
+      setResults(res);
+      setSelectedId((cur) => preferId ?? (list.some((s) => s.id === cur) ? cur : (list[0]?.id ?? '')));
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+  useEffect(() => {
+    void reload();
+  }, []);
+
+  const resultsBySuite = useMemo(() => {
+    const map = new Map<string, SuiteResult[]>();
+    for (const r of results) map.set(r.suiteId, [...(map.get(r.suiteId) ?? []), r]);
+    return map;
+  }, [results]);
+
+  // ------------------------------------------------------------ running
+
+  async function start(s: Suite) {
+    if (busy || selected.length === 0) return;
+    const judging = judge && selected.length >= 2;
+    const modelIds = judging && hideNames ? shuffle(selected) : [...selected];
+    setRun({
+      suite: s,
+      modelIds,
+      mode,
+      judge: judging,
+      hideNames: judging && hideNames,
+      items: s.prompts.map((prompt) => ({ prompt, answers: Object.fromEntries(modelIds.map((id) => [id, emptyAnswer()])) })),
+      current: 0,
+      showScorecard: false,
+      saved: false,
+    });
+
+    const updateFor =
+      (i: number): UpdateAnswer =>
+      (id, patch) =>
+        setRun((r) => {
+          if (!r) return r;
+          const items = [...r.items];
+          items[i] = { ...items[i], answers: { ...items[i].answers, [id]: applyPatch(items[i].answers[id] ?? emptyAnswer(), patch) } };
+          return { ...r, items };
+        });
+    const fresh = (prompt: string) => [{ role: 'user' as const, content: prompt }];
+
+    const ctrl = new AbortController();
+    abortRef.current = ctrl;
+    setBusy(true);
+    try {
+      if (mode === 'parallel') {
+        // Prompt by prompt, every model at once.
+        for (let i = 0; i < s.prompts.length; i++) {
+          await runRound(modelIds.map((modelId) => ({ modelId, messages: fresh(s.prompts[i]) })), settings, 'parallel', ctrl.signal, updateFor(i));
+        }
+      } else {
+        // Model by model, so each model loads only once for the whole suite.
+        for (const modelId of modelIds) {
+          for (let i = 0; i < s.prompts.length; i++) {
+            await runOne({ modelId, messages: fresh(s.prompts[i]) }, settings, true, ctrl.signal, updateFor(i));
+          }
+        }
+      }
+    } finally {
+      abortRef.current = null;
+      setBusy(false);
+      onRunFinished();
+      // Without judging there is nothing left to do: go straight to the scorecard.
+      setRun((r) => (r && !r.judge && !ctrl.signal.aborted ? { ...r, showScorecard: true } : r));
+    }
+  }
+
+  const allJudged = !!run && run.items.every((it) => it.pick !== undefined);
+  const namesHidden = !!run && run.hideNames && !allJudged;
+
+  function pick(i: number, winner: string | null) {
+    setRun((r) => {
+      if (!r) return r;
+      const items = r.items.map((it, j) => (j === i ? { ...it, pick: winner } : it));
+      const nextUnjudged = items.findIndex((it, j) => j > i && it.pick === undefined);
+      const done = items.every((it) => it.pick !== undefined);
+      return { ...r, items, current: nextUnjudged >= 0 ? nextUnjudged : i, showScorecard: done ? true : r.showScorecard };
+    });
+  }
+
+  // Save a scorecard the first time it is shown.
+  useEffect(() => {
+    if (!run?.showScorecard || run.saved) return;
+    const summary = summarize(run.modelIds, run.items);
+    setRun((r) => (r ? { ...r, saved: true } : r));
+    api
+      .saveResult({
+        suiteId: run.suite.id,
+        suiteName: run.suite.name,
+        models: run.modelIds.map((id) => ({ id, name: nameOf(id) })),
+        picks: run.judge ? run.items.filter((it) => it.pick !== undefined).map((it) => ({ prompt: it.prompt, winnerId: it.pick ?? null })) : [],
+        summary: summary.map(({ modelId, avgGenTps, avgTtftMs, totalTokens }) => ({ modelId, avgGenTps, avgTtftMs, totalTokens })),
+      })
+      .then(() => api.results().then(setResults))
+      .catch((err) => setError(`Could not save the result: ${err instanceof Error ? err.message : err}`));
+  }, [run?.showScorecard]);
+
+  function backToSuites() {
+    if (run && !run.saved && !confirm('Leave this run? Its answers will be discarded.')) return;
+    setRun(null);
+  }
+
+  // ------------------------------------------------------------ editing
+
+  async function saveSuite(name: string, prompts: string[]) {
+    const saved = await api.saveSuite({ id: editing?.suite?.id, name, prompts });
+    setEditing(null);
+    await reload(saved.id);
+  }
+
+  async function deleteSuite(s: Suite) {
+    if (!confirm(`Delete the suite "${s.name}"?`)) return;
+    await api.deleteSuite(s.id);
+    await reload();
+  }
+
+  async function restoreBuiltIns() {
+    if (!confirm('Restore the built-in suites? Suites you created or edited will be replaced.')) return;
+    await api.resetSuites();
+    await reload();
+  }
+
+  async function resetStandings(s: Suite) {
+    if (!confirm(`Delete all saved results for "${s.name}"?`)) return;
+    await api.clearResults(s.id);
+    await reload(s.id);
+  }
+
+  // ------------------------------------------------------------ render: run + scorecard
+
+  if (run) {
+    const total = run.items.length * run.modelIds.length;
+    const finished = run.items.reduce((n, it) => n + run.modelIds.filter((id) => isFinished(it.answers[id])).length, 0);
+    const judgedCount = run.items.filter((it) => it.pick !== undefined).length;
+    const item = run.items[run.current];
+    const itemDone = run.modelIds.every((id) => isFinished(item.answers[id]));
+    const label = (id: string, i: number) => (namesHidden ? `Model ${LETTERS[i]}` : run.hideNames ? `${LETTERS[i]} · ${nameOf(id)}` : nameOf(id));
+    const summary = summarize(run.modelIds, run.items);
+
+    return (
+      <div className="view suites">
+        <div className="toolbar">
+          <button className="ghost small" onClick={backToSuites} disabled={busy}>
+            ← Back to suites
+          </button>
+          <strong>{run.suite.name}</strong>
+          <span className="muted small">
+            {finished}/{total} answers{run.judge ? ` · ${judgedCount}/${run.items.length} judged` : ''} · {run.mode}
+          </span>
+          <div className="spacer" />
+          {busy && abortRef.current && (
+            <button className="danger small" onClick={() => abortRef.current?.abort()}>
+              Stop
+            </button>
+          )}
+          {!busy && !run.showScorecard && (
+            <button className="primary small" onClick={() => setRun({ ...run, showScorecard: true })}>
+              {run.judge && !allJudged ? 'Finish without judging the rest' : 'See scorecard'}
+            </button>
+          )}
+          {run.showScorecard && (
+            <>
+              <ExportMenu
+                filename={`suite-${run.suite.name.toLowerCase().replace(/\W+/g, '-')}`}
+                build={() => ({
+                  title: `Test suite: ${run.suite.name}`,
+                  settings,
+                  modelIds: run.modelIds,
+                  models,
+                  sections: run.items.map((it, i) => ({
+                    heading: `Prompt ${i + 1}`,
+                    prompt: it.prompt,
+                    answers: it.answers,
+                    note: it.pick === undefined ? undefined : `Pick: ${it.pick === null ? 'tie' : nameOf(it.pick)}`,
+                  })),
+                })}
+              />
+              <button className="small" onClick={() => setRun({ ...run, showScorecard: false })}>
+                Review answers
+              </button>
+              <button className="primary small" onClick={() => void start(run.suite)} disabled={busy || selected.length === 0}>
+                Run again
+              </button>
+            </>
+          )}
+        </div>
+
+        {error && <pre className="error">{error}</pre>}
+
+        {run.showScorecard ? (
+          <div className="scroll">
+            <Scorecard
+              suiteName={run.suite.name}
+              modelIds={run.modelIds}
+              nameOf={nameOf}
+              items={run.items}
+              summary={summary}
+              judged={run.judge && judgedCount > 0}
+            />
+          </div>
+        ) : (
+          <>
+            <div className="stepper">
+              <button className="ghost small" disabled={run.current === 0} onClick={() => setRun({ ...run, current: run.current - 1 })}>
+                ‹
+              </button>
+              <span>
+                Prompt {run.current + 1} of {run.items.length}
+              </span>
+              <button
+                className="ghost small"
+                disabled={run.current === run.items.length - 1}
+                onClick={() => setRun({ ...run, current: run.current + 1 })}
+              >
+                ›
+              </button>
+              <div className="dots">
+                {run.items.map((it, i) => {
+                  const done = run.modelIds.every((id) => isFinished(it.answers[id]));
+                  const state = it.pick !== undefined ? 'judged' : done ? 'done' : 'pending';
+                  return (
+                    <button
+                      key={i}
+                      className={`dot-btn ${state} ${i === run.current ? 'current' : ''}`}
+                      title={`Prompt ${i + 1}: ${state}`}
+                      onClick={() => setRun({ ...run, current: i })}
+                    />
+                  );
+                })}
+              </div>
+            </div>
+            <ColumnHeaders
+              labels={run.modelIds.map((id, i) => {
+                const m = models.get(id);
+                return {
+                  key: id,
+                  title: label(id, i),
+                  subtitle: namesHidden || !m ? undefined : [m.quant, fmtBytes(m.sizeBytes)].filter(Boolean).join(' · '),
+                };
+              })}
+            />
+            <div className="scroll">
+              <RoundView
+                key={run.current}
+                prompt={item.prompt}
+                order={run.modelIds}
+                answers={item.answers}
+                mode={run.mode}
+                advanced={advanced}
+                hideIdentity={namesHidden}
+                hideThinking={settings.hideThinking}
+                footer={
+                  run.judge && (
+                    <div className="vote-bar">
+                      {itemDone ? (
+                        <>
+                          <span>Which answer is best?</span>
+                          {run.modelIds.map((id, i) => (
+                            <button key={id} className={item.pick === id ? 'primary' : ''} onClick={() => pick(run.current, id)}>
+                              {namesHidden ? `Model ${LETTERS[i]}` : label(id, i)}
+                            </button>
+                          ))}
+                          <button className={item.pick === null ? 'primary' : 'ghost'} onClick={() => pick(run.current, null)}>
+                            Tie
+                          </button>
+                        </>
+                      ) : (
+                        <span className="muted">You can pick the best answer once every model has answered this prompt.</span>
+                      )}
+                    </div>
+                  )
+                }
+              />
+            </div>
+          </>
+        )}
+      </div>
+    );
+  }
+
+  // ------------------------------------------------------------ render: suite list
+
+  const suiteStandings = suite ? standings(resultsBySuite.get(suite.id) ?? []) : [];
+  const canJudge = selected.length >= 2;
+
+  return (
+    <div className="view suites">
+      <div className="toolbar">
+        <h2>Test suites</h2>
+        <span className="muted small">Run the same prompts through every selected model and score the answers.</span>
+        <div className="spacer" />
+        <button className="ghost small" onClick={() => void restoreBuiltIns()} disabled={busy}>
+          Restore built-in suites
+        </button>
+      </div>
+      {error && <pre className="error">{error}</pre>}
+
+      <div className="scroll">
+        <div className="suite-grid">
+          {suites.map((s) => {
+            const last = resultsBySuite.get(s.id)?.at(-1);
+            return (
+              <button key={s.id} className={`suite-card ${s.id === selectedId ? 'selected' : ''}`} onClick={() => setSelectedId(s.id)}>
+                <span className="suite-name">{s.name}</span>
+                <span className="muted small">
+                  {s.prompts.length} prompt{s.prompts.length === 1 ? '' : 's'}
+                </span>
+                <span className="muted small">{last ? describeResult(last) : 'Not run yet'}</span>
+              </button>
+            );
+          })}
+          <button className="suite-card new" onClick={() => setEditing({ suite: null })} disabled={busy}>
+            <span className="suite-name">+ New suite</span>
+          </button>
+        </div>
+
+        {suite && (
+          <div className="suite-detail panel">
+            <div className="panel-head">
+              <h3>{suite.name}</h3>
+              <div className="row gap-s">
+                <button className="ghost small" onClick={() => setEditing({ suite })} disabled={busy}>
+                  Edit
+                </button>
+                <button className="ghost small" onClick={() => void deleteSuite(suite)} disabled={busy}>
+                  Delete
+                </button>
+              </div>
+            </div>
+
+            <ol className="preset-list">
+              {suite.prompts.map((p, i) => (
+                <li key={i}>{p}</li>
+              ))}
+            </ol>
+
+            <div className="run-options">
+              <label className="check inline" title={canJudge ? '' : 'Select at least two models to judge'}>
+                <input type="checkbox" checked={judge && canJudge} disabled={!canJudge} onChange={(e) => setJudge(e.target.checked)} />
+                <span>Pick the best answer for each prompt</span>
+              </label>
+              <label className="check inline">
+                <input
+                  type="checkbox"
+                  checked={hideNames && judge && canJudge}
+                  disabled={!judge || !canJudge}
+                  onChange={(e) => setHideNames(e.target.checked)}
+                />
+                <span>Hide model names while judging</span>
+              </label>
+              <div className="spacer" />
+              <button className="primary" disabled={busy || selected.length === 0} onClick={() => void start(suite)}>
+                Run on {selected.length} model{selected.length === 1 ? '' : 's'}
+              </button>
+            </div>
+            {selected.length === 0 && <p className="muted small">Select models on the left first.</p>}
+
+            <div className="panel-head standings-head">
+              <h3>Standings for this suite</h3>
+              {suiteStandings.length > 0 && (
+                <button className="ghost small" onClick={() => void resetStandings(suite)} disabled={busy}>
+                  Reset
+                </button>
+              )}
+            </div>
+            {suiteStandings.length === 0 ? (
+              <p className="muted small">No judged runs yet. Run this suite with judging on to see which model does best at it.</p>
+            ) : (
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>#</th>
+                    <th>Model</th>
+                    <th>Win rate</th>
+                    <th>Wins</th>
+                    <th>Ties</th>
+                    <th>Prompts judged</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {suiteStandings.map((r, i) => (
+                    <tr key={r.id}>
+                      <td>{i + 1}</td>
+                      <td>{r.name}</td>
+                      <td>
+                        <div className="winrate">
+                          <div className="winrate-bar" style={{ width: `${r.winRate * 100}%` }} />
+                          <span>{Math.round(r.winRate * 100)}%</span>
+                        </div>
+                      </td>
+                      <td>{r.wins}</td>
+                      <td>{r.ties}</td>
+                      <td>{r.judged}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
+          </div>
+        )}
+      </div>
+
+      {editing && <SuiteEditor suite={editing.suite} onSave={saveSuite} onCancel={() => setEditing(null)} />}
+    </div>
+  );
+}

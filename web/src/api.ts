@@ -1,4 +1,4 @@
-import type { ChatMessage, LeaderboardRow, ModelInfo, Preset, Settings, Stats, SystemInfo, Vote } from './types';
+import type { ChatMessage, ModelInfo, Settings, Stats, Suite, SuiteResult, SystemInfo } from './types';
 
 async function json<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
@@ -24,19 +24,17 @@ export const api = {
   system: () => json<SystemInfo>('/api/system'),
   models: () => json<ModelInfo[]>('/api/models'),
   unload: (body: { ids?: string[]; except?: string[] }) => json<unknown>('/api/unload', send('POST', body)),
-  leaderboard: () => json<LeaderboardRow[]>('/api/leaderboard'),
-  votes: () => json<Vote[]>('/api/votes'),
-  vote: (body: Omit<Vote, 'id' | 'createdAt'>) => json<Vote>('/api/votes', send('POST', body)),
-  clearVotes: () => json<unknown>('/api/votes', send('DELETE')),
-  presets: () => json<Preset[]>('/api/presets'),
-  savePreset: (preset: Partial<Preset> & { name: string; prompts: string[] }) =>
-    json<Preset>('/api/presets', send('POST', preset)),
-  deletePreset: (id: string) => json<unknown>(`/api/presets/${encodeURIComponent(id)}`, send('DELETE')),
-  resetPresets: () => json<Preset[]>('/api/presets/reset', send('POST')),
+  suites: () => json<Suite[]>('/api/suites'),
+  saveSuite: (suite: Partial<Suite> & { name: string; prompts: string[] }) => json<Suite>('/api/suites', send('POST', suite)),
+  deleteSuite: (id: string) => json<unknown>(`/api/suites/${encodeURIComponent(id)}`, send('DELETE')),
+  resetSuites: () => json<Suite[]>('/api/suites/reset', send('POST')),
+  results: (suiteId?: string) => json<SuiteResult[]>(`/api/results${suiteId ? `?suiteId=${encodeURIComponent(suiteId)}` : ''}`),
+  saveResult: (result: Omit<SuiteResult, 'id' | 'createdAt'>) => json<SuiteResult>('/api/results', send('POST', result)),
+  clearResults: (suiteId: string) => json<unknown>(`/api/results?suiteId=${encodeURIComponent(suiteId)}`, send('DELETE')),
 };
 
 export interface StreamHandlers {
-  onStatus?: (status: { state: 'loading' | 'ready' | 'generating'; cold?: boolean; loadMs?: number }) => void;
+  onStatus?: (status: { state: 'loading' | 'ready' | 'generating'; restart?: boolean; cold?: boolean; loadMs?: number }) => void;
   onToken?: (text: string) => void;
   onReasoning?: (text: string) => void;
   onStats?: (stats: Stats) => void;

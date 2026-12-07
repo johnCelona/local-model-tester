@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express';
-import { ensureLoaded, isLoaded } from './llama.js';
+import { config } from './config.js';
+import { ensureLoaded, loadState, type LaunchRequest } from './llama.js';
 import { getModel } from './models.js';
 
 interface ChatBody {
@@ -10,8 +11,13 @@ interface ChatBody {
     temperature?: number;
     topP?: number;
     maxTokens?: number;
-    /** false asks the chat template to skip the thinking phase (Qwen-style `enable_thinking`). */
-    thinking?: boolean;
+    /** Context window the model is started with. Changing it restarts the model. */
+    ctxSize?: number;
+    /**
+     * 'off' asks the chat template to skip thinking (Qwen-style `enable_thinking`);
+     * a number caps thinking tokens (llama-server --reasoning-budget); 'unlimited' = no cap.
+     */
+    thinking?: 'off' | 'unlimited' | number;
   };
   /** Unload every other model first (sequential run mode). */
   exclusive?: boolean;
@@ -28,6 +34,8 @@ export interface ChatStats {
   promptTps: number | null;
   genTps: number | null;
   finishReason: string | null;
+  maxTokens: number;
+  reasoningBudget: number | null;
   nCtx: number | null;
   nCtxTrain: number | null;
   nParams: number | null;
@@ -37,6 +45,7 @@ export interface ChatStats {
 }
 
 const numOrNull = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, Math.round(v)));
 
 /**
  * POST /api/chat: loads the model if needed, then streams the reply back as
@@ -71,13 +80,22 @@ export async function handleChat(req: Request, res: Response) {
     if (!res.writableFinished) abort.abort();
   });
 
+  const s = body.settings ?? {};
+  const ctxSize = clamp(numOrNull(s.ctxSize) ?? config.ctxSize, 2048, 131072);
+  const maxTokens = clamp(numOrNull(s.maxTokens) ?? 2048, 16, ctxSize);
+  const thinkingOff = s.thinking === 'off';
+  const launch: LaunchRequest = {
+    ctxSize,
+    reasoningBudget: thinkingOff ? null : typeof s.thinking === 'number' ? clamp(s.thinking, 0, ctxSize) : -1,
+  };
+
   try {
-    send('status', { state: isLoaded(model.id) ? 'ready' : 'loading' });
-    const load = await ensureLoaded(model, { exclusive: !!body.exclusive });
+    const state = loadState(model.id, launch);
+    send('status', { state: state === 'ready' ? 'ready' : 'loading', restart: state === 'restart' });
+    const load = await ensureLoaded(model, launch, { exclusive: !!body.exclusive });
     if (abort.signal.aborted) return;
     send('status', { state: 'generating', cold: load.cold, loadMs: load.loadMs });
 
-    const s = body.settings ?? {};
     const messages = [
       ...(s.systemPrompt?.trim() ? [{ role: 'system' as const, content: s.systemPrompt.trim() }] : []),
       ...body.messages.filter((m) => m.role !== 'system'),
@@ -94,8 +112,8 @@ export async function handleChat(req: Request, res: Response) {
         stream_options: { include_usage: true },
         ...(s.temperature !== undefined && { temperature: s.temperature }),
         ...(s.topP !== undefined && { top_p: s.topP }),
-        ...(s.maxTokens && { max_tokens: s.maxTokens }),
-        ...(s.thinking === false && { chat_template_kwargs: { enable_thinking: false } }),
+        max_tokens: maxTokens,
+        ...(thinkingOff && { chat_template_kwargs: { enable_thinking: false } }),
       }),
       signal: abort.signal,
     });
@@ -162,6 +180,8 @@ export async function handleChat(req: Request, res: Response) {
         numOrNull(timings?.predicted_per_second) ??
         (completionTokens && genWindowMs > 0 ? completionTokens / (genWindowMs / 1000) : null),
       finishReason,
+      maxTokens,
+      reasoningBudget: thinkingOff ? null : load.launch.reasoningBudget,
       nCtx: load.meta.nCtx,
       nCtxTrain: load.meta.nCtxTrain,
       nParams: load.meta.nParams,

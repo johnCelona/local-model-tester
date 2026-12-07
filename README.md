@@ -1,7 +1,7 @@
 # Local Model Arena
 
 Compare local LLMs side by side in your browser. Pick two or more GGUF models on your machine, send one prompt,
-and watch every model answer at once, with speed stats, blind voting, and repeatable prompt sets.
+and watch every model answer at once, with speed stats and repeatable, scored test suites.
 
 Everything runs on your own hardware through [llama.cpp](https://github.com/ggml-org/llama.cpp). Nothing is
 sent to a cloud service.
@@ -11,18 +11,21 @@ sent to a cloud service.
 - **Side-by-side multi-turn chat.** One prompt goes to every selected model. Each model keeps its own
   conversation history, so you can ask follow-ups. Answers stream live, with Markdown, code and math rendering.
 - **Advanced stats** (toggle in the top bar): generation speed and prompt-processing speed in tokens/sec, time to
-  first token, total time, token counts (including prompt-cache hits), cold vs. warm load time, parameter count,
-  quantization, file size and context size. The best value in each round is highlighted with ★.
-- **Shared settings.** System prompt, temperature, top-p, max tokens, and a thinking on/off switch are applied
-  identically to every model, so the comparison is fair. Reasoning output is shown in a collapsible block, or
-  can be hidden entirely.
-- **Blind mode and leaderboard.** Columns are shuffled and labelled *Model A / B / C*. Vote for the best
-  answer (or a tie) and the names are revealed. Votes build a local win-rate leaderboard.
-- **Prompt presets and export.** Run a saved prompt set (coding, reasoning, writing, and more, or your own)
-  through every model in one click. Export any comparison as Markdown, which renders well on GitHub, or as JSON.
-- **Memory-aware run mode.** Each model's memory use is estimated against your RAM. **Auto** runs models in
-  parallel when they fit, or one at a time (load → answer → unload) when they don't. You can also force either
-  mode.
+  first token, total time, token counts (including prompt-cache hits), cold vs. warm load time, thinking cap,
+  parameter count, quantization, file size and context size. The best value in each round is highlighted with ★.
+- **Shared settings.** System prompt, temperature, top-p and run mode are applied identically to every model, so
+  the comparison is fair.
+- **Limits you control.** Max tokens per answer (1k–16k, or a custom value), the context window (4k–32k), and a
+  **thinking cap** for reasoning models. When the cap is reached, llama.cpp makes the model stop thinking and
+  answer, so a model that is going in circles can't use up the whole answer budget. If an answer is cut off, the
+  app tells you which setting to raise.
+- **Test suites with scorecards.** Run a set of prompts (coding, reasoning, writing, and more, or your own)
+  through every model. Pick the best answer for each prompt, with names optionally hidden while you judge, and
+  get a scorecard of wins, speed and cut-offs. Each suite keeps its own standings, because a model that wins at
+  coding may lose at writing. Export any comparison or run as Markdown, which renders well on GitHub, or as JSON.
+- **Memory-aware run mode.** Each model's memory use is estimated for the chosen context window and compared with
+  your RAM. **Auto** runs models in parallel when they fit, or one at a time (load → answer → unload) when they
+  don't. You can also force either mode.
 
 ## Requirements
 
@@ -75,10 +78,11 @@ All settings are optional environment variables, read from `.env`:
 | `LLAMA_SERVER_BIN` | `llama-server` | Path to the llama-server binary |
 | `PORT` | `3001` | API server port. The dev UI runs on 5173 and proxies `/api` to it |
 | `LLAMA_BASE_PORT` | `8081` | First port tried for model processes (one per loaded model) |
-| `CTX_SIZE` | `8192` | Context window per model, in tokens |
+| `CTX_SIZE` | `8192` | Default context window, in tokens (the UI setting overrides it) |
 | `GPU_LAYERS` | `99` | Layers offloaded to the GPU (`99` = all, `0` = CPU only) |
 | `GPU_BUDGET_FRACTION` | `0.66` | Share of RAM treated as usable when choosing parallel vs. sequential |
 | `LOAD_TIMEOUT_MS` | `180000` | How long to wait for a model to load |
+| `DATA_DIR` | `data` | Where suites and results are stored |
 
 ## Production build
 
@@ -101,7 +105,9 @@ Browser (React)  ──/api──►  Express server  ──spawns──►  lla
   `--reasoning-format deepseek`, so it can be collapsed separately from the answer.
 - Speed numbers come from llama.cpp's own `timings`. Time to first token and total time are measured by the
   server.
-- Votes and presets are stored as JSON in `data/`, which git ignores.
+- Context window and thinking cap are fixed when a llama-server process starts, so changing them in the UI
+  reloads the affected models on their next answer. "Thinking off" is applied per request and needs no reload.
+- Test suites and their results are stored as JSON in `data/`, which git ignores.
 
 ### Tips for fair benchmarks
 
@@ -110,8 +116,11 @@ Browser (React)  ──/api──►  Express server  ──spawns──►  lla
 - The first answer after loading includes the load time in the "Model load" stat. Later answers are warm.
 - Keep temperature low (for example 0–0.3) when comparing factual or coding answers. Use higher values for
   creative prompts.
-- The **thinking** switch asks reasoning models (Qwen-style templates) to skip thinking. Models without that
-  option ignore it.
+- **Token limits are settings, not hardware limits.** Your hardware decides how large a context window fits in
+  memory, because the KV cache grows with context, and how fast tokens are generated.
+- **Max tokens includes thinking.** If a reasoning model keeps getting cut off, lower the thinking cap
+  (1,024 is the default) or raise max tokens. *Thinking: Off* asks reasoning models (Qwen-style templates) to
+  answer directly. Models without that option ignore it.
 
 ## Project structure
 
@@ -122,11 +131,12 @@ server/            Express API + llama-server process manager
   chat.ts          streaming chat proxy → server-sent events + stats
   models.ts        GGUF discovery (shards, quantization, size)
   memory.ts        memory estimates and budget
-  store.ts         votes + presets persistence (data/*.json)
+  store.ts         suites + results persistence (data/*.json)
 web/src/           React UI
   App.tsx          layout, model selection, tabs
   runner.ts        parallel / sequential orchestration
-  components/      CompareView, PresetsView, Leaderboard, ModelPicker, SettingsPanel, …
+  suites.ts        scorecard + standings maths
+  components/      CompareView, SuitesView, Scorecard, SuiteEditor, ModelPicker, SettingsPanel, …
 ```
 
 ## License

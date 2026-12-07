@@ -1,7 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { config } from './config.js';
-import { estimateModelBytes } from './memory.js';
 
 export interface ModelInfo {
   /** Stable id: path relative to MODELS_DIR, without the shard suffix. */
@@ -14,7 +13,6 @@ export interface ModelInfo {
   sizeBytes: number;
   quant: string | null;
   shards: number;
-  estimateBytes: number;
 }
 
 const SHARD_RE = /-(\d{5})-of-(\d{5})\.gguf$/i;
@@ -83,7 +81,6 @@ export async function scanModels(): Promise<ModelInfo[]> {
       sizeBytes,
       quant: parseQuant(path.posix.basename(g.firstShard)),
       shards: g.files.length,
-      estimateBytes: estimateModelBytes(sizeBytes),
     });
   }
 

@@ -1,53 +1,46 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from './api';
 import { CompareView } from './components/CompareView';
-import { Leaderboard } from './components/Leaderboard';
 import { ModelPicker } from './components/ModelPicker';
-import { PresetsView } from './components/PresetsView';
 import { SettingsPanel } from './components/SettingsPanel';
+import { SuitesView } from './components/SuitesView';
 import { effectiveMode } from './runner';
 import type { ChatState, ModelInfo, Settings, SystemInfo } from './types';
-import { fmtBytes, shuffle, useStored } from './util';
+import { fmtBytes, useStored } from './util';
 
 const DEFAULT_SETTINGS: Settings = {
   systemPrompt: '',
   temperature: 0.7,
   topP: 0.95,
   maxTokens: 2048,
+  ctxSize: 8192,
   runMode: 'auto',
-  thinking: true,
+  thinking: 1024,
   hideThinking: false,
 };
 
-type Tab = 'compare' | 'presets' | 'leaderboard';
+type Tab = 'compare' | 'suites';
 const TABS: { id: Tab; label: string }[] = [
   { id: 'compare', label: 'Compare' },
-  { id: 'presets', label: 'Presets' },
-  { id: 'leaderboard', label: 'Leaderboard' },
+  { id: 'suites', label: 'Test suites' },
 ];
 
-const newChat = (ids: string[], blind: boolean): ChatState => ({
-  order: blind ? shuffle(ids) : [...ids],
-  blind,
-  revealed: false,
-  rounds: [],
-});
+const newChat = (ids: string[]): ChatState => ({ order: [...ids], rounds: [] });
 
 export default function App() {
   const [system, setSystem] = useState<SystemInfo | null>(null);
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selected, setSelected] = useStored<string[]>('arena.selected', []);
-  const [settings, setSettings] = useStored<Settings>('arena.settings', DEFAULT_SETTINGS);
+  const [settings, setSettings] = useStored<Settings>('arena.settings.v2', DEFAULT_SETTINGS);
   const [advanced, setAdvanced] = useStored('arena.advancedStats', false);
-  const [blindPref, setBlindPref] = useStored('arena.blind', false);
   const [tab, setTab] = useState<Tab>('compare');
-  const [chat, setChat] = useState<ChatState>(() => newChat(selected, blindPref && selected.length >= 2));
+  const [chat, setChat] = useState<ChatState>(() => newChat(selected));
   const [busy, setBusy] = useState(false);
 
   const modelMap = useMemo(() => new Map(models.map((m) => [m.id, m])), [models]);
   const chosen = useMemo(() => selected.map((id) => modelMap.get(id)).filter((m): m is ModelInfo => !!m), [selected, modelMap]);
-  const mode = effectiveMode(settings.runMode, chosen, system?.budgetBytes);
+  const mode = effectiveMode(settings.runMode, chosen, system?.budgetBytes, settings.ctxSize);
 
   const refreshModels = useCallback(async () => {
     try {
@@ -69,7 +62,7 @@ export default function App() {
     const valid = selected.filter((id) => modelMap.has(id));
     if (valid.length !== selected.length) {
       setSelected(valid);
-      setChat(newChat(valid, chat.blind && valid.length >= 2));
+      setChat(newChat(valid));
     }
   }, [models]);
 
@@ -78,13 +71,7 @@ export default function App() {
   const changeSelection = (ids: string[]) => {
     if (!confirmReset()) return;
     setSelected(ids);
-    setChat(newChat(ids, chat.blind && ids.length >= 2));
-  };
-
-  const toggleBlind = (blind: boolean) => {
-    if (!confirmReset()) return;
-    setBlindPref(blind);
-    setChat(newChat(selected, blind));
+    setChat(newChat(ids));
   };
 
   const unloadAll = async () => {
@@ -126,6 +113,7 @@ export default function App() {
           system={system}
           runMode={settings.runMode}
           mode={mode}
+          ctxSize={settings.ctxSize}
           busy={busy}
           onRefresh={() => void refreshModels()}
           onUnloadAll={() => void unloadAll()}
@@ -157,12 +145,11 @@ export default function App() {
             busy={busy}
             setBusy={setBusy}
             onRunFinished={() => void refreshModels()}
-            onNewChat={() => setChat(newChat(selected, chat.blind))}
-            onToggleBlind={toggleBlind}
+            onNewChat={() => setChat(newChat(selected))}
           />
         </div>
-        <div hidden={tab !== 'presets'} className="tab-panel">
-          <PresetsView
+        <div hidden={tab !== 'suites'} className="tab-panel">
+          <SuitesView
             models={modelMap}
             selected={selected}
             settings={settings}
@@ -172,9 +159,6 @@ export default function App() {
             setBusy={setBusy}
             onRunFinished={() => void refreshModels()}
           />
-        </div>
-        <div hidden={tab !== 'leaderboard'} className="tab-panel">
-          <Leaderboard active={tab === 'leaderboard'} />
         </div>
       </main>
     </div>

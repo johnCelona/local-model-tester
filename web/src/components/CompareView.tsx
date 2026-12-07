@@ -1,8 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from 'react';
-import { api } from '../api';
 import { applyPatch, emptyAnswer, historyFor, runRound, type UpdateAnswer } from '../runner';
 import type { ChatState, ConcreteMode, ModelInfo, Settings } from '../types';
-import { fmtBytes, isFinished, LETTERS } from '../util';
+import { fmtBytes } from '../util';
 import { ExportMenu } from './ExportMenu';
 import { ColumnHeaders, RoundView } from './RoundView';
 
@@ -17,41 +16,80 @@ interface Props {
   setBusy: (busy: boolean) => void;
   onRunFinished: () => void;
   onNewChat: () => void;
-  onToggleBlind: (blind: boolean) => void;
 }
 
+/** How close to the bottom (px) counts as "at the bottom" for re-enabling auto-follow. */
+const BOTTOM_SLACK = 40;
+
 export function CompareView(props: Props) {
-  const { chat, setChat, models, settings, mode, advanced, busy, setBusy, onRunFinished, onNewChat, onToggleBlind } = props;
+  const { chat, setChat, models, settings, mode, advanced, busy, setBusy, onRunFinished, onNewChat } = props;
   const [input, setInput] = useState('');
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const stickToBottom = useRef(true);
 
-  const hidden = chat.blind && !chat.revealed;
-  const nameOf = (id: string) => models.get(id)?.name ?? id;
-  const labels = chat.order.map((id, i) => {
-    const m = models.get(id);
-    return {
-      key: id,
-      title: hidden ? `Model ${LETTERS[i]}` : chat.blind ? `${LETTERS[i]} · ${nameOf(id)}` : nameOf(id),
-      subtitle: hidden || !m ? undefined : [m.quant, fmtBytes(m.sizeBytes)].filter(Boolean).join(' · '),
-    };
-  });
+  // Auto-follow: on while the user is at the bottom; off as soon as they scroll up.
+  const follow = useRef(true);
+  const lastTop = useRef(0);
+  const [showJump, setShowJump] = useState(false);
 
-  // Follow the stream unless the user has scrolled up to read.
+  const setFollow = (on: boolean) => {
+    follow.current = on;
+    if (on) setShowJump(false);
+  };
+
   useEffect(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const onScroll = () => {
-      stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+    const atBottom = () => el.scrollHeight - el.scrollTop - el.clientHeight <= BOTTOM_SLACK;
+    let userUpAt = 0;
+    const userScrolledUp = () => {
+      userUpAt = performance.now();
+      setFollow(false);
     };
-    el.addEventListener('scroll', onScroll);
-    return () => el.removeEventListener('scroll', onScroll);
-  }, []);
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaY < 0) userScrolledUp(); // intent to read upward, before the scroll even lands
+    };
+    const onScroll = () => {
+      const movedUp = el.scrollTop < lastTop.current - 1;
+      if (movedUp && !atBottom()) {
+        // Scrollbar drag or keyboard. (Our own scrolls only move down; a collapsing
+        // thinking block can clamp scrollTop, but that leaves us at the bottom.)
+        setFollow(false);
+      } else if (atBottom() && performance.now() - userUpAt > 300) {
+        setFollow(true); // the user came back down to the latest content
+      }
+      lastTop.current = el.scrollTop;
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (['ArrowUp', 'PageUp', 'Home'].includes(e.key)) userScrolledUp();
+    };
+    el.addEventListener('wheel', onWheel, { passive: true });
+    el.addEventListener('scroll', onScroll, { passive: true });
+    el.addEventListener('keydown', onKey);
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+      el.removeEventListener('scroll', onScroll);
+      el.removeEventListener('keydown', onKey);
+    };
+  }, [chat.order.length > 0]);
+
   useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
-  }, [chat.rounds]);
+    if (!el) return;
+    if (follow.current) {
+      el.scrollTop = el.scrollHeight;
+      lastTop.current = el.scrollTop;
+    } else if (busy) {
+      setShowJump(true);
+    }
+  }, [chat.rounds, busy]);
+
+  const jumpToLatest = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    setFollow(true);
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+  };
 
   async function send() {
     const prompt = input.trim();
@@ -67,7 +105,7 @@ export function CompareView(props: Props) {
       rounds: [...c.rounds, { prompt, mode, answers: Object.fromEntries(c.order.map((id) => [id, emptyAnswer()])) }],
     }));
     setInput('');
-    stickToBottom.current = true;
+    setFollow(true); // sending is a deliberate action: show the new round
 
     const update: UpdateAnswer = (id, patch) =>
       setChat((c) => {
@@ -90,56 +128,35 @@ export function CompareView(props: Props) {
     }
   }
 
-  async function vote(winnerId: string | null) {
-    const last = chat.rounds.length - 1;
-    const round = chat.rounds[last];
-    try {
-      await api.vote({
-        prompt: round.prompt,
-        contestants: chat.order.map((id) => ({ id, name: nameOf(id) })),
-        winnerId,
-      });
-    } catch (err) {
-      alert(`Could not save the vote: ${err instanceof Error ? err.message : err}`);
-      return;
-    }
-    setChat((c) => {
-      const rounds = [...c.rounds];
-      rounds[last] = { ...rounds[last], vote: { winnerId } };
-      return { ...c, revealed: true, rounds };
-    });
-  }
-
-  const lastIndex = chat.rounds.length - 1;
+  const nameOf = (id: string) => models.get(id)?.name ?? id;
+  const labels = chat.order.map((id) => {
+    const m = models.get(id);
+    return {
+      key: id,
+      title: nameOf(id),
+      subtitle: m ? [m.quant, fmtBytes(m.sizeBytes)].filter(Boolean).join(' · ') : undefined,
+    };
+  });
 
   return (
     <div className="view compare">
       <div className="toolbar">
-        <label className="check inline" title={chat.order.length < 2 ? 'Select at least two models' : 'Hide model names until you vote'}>
-          <input
-            type="checkbox"
-            checked={chat.blind}
-            disabled={busy || chat.order.length < 2}
-            onChange={(e) => onToggleBlind(e.target.checked)}
-          />
-          <span>Blind mode</span>
-        </label>
+        <span className="muted small">
+          {chat.order.length > 0
+            ? `${chat.order.length} model${chat.order.length === 1 ? '' : 's'} · ${mode} · each keeps its own chat history`
+            : 'No models selected'}
+        </span>
         <div className="spacer" />
         <ExportMenu
           filename="comparison"
-          disabled={chat.rounds.length === 0 || hidden || busy}
-          disabledReason={hidden ? 'Vote or reveal first' : 'Nothing to export yet'}
+          disabled={chat.rounds.length === 0 || busy}
+          disabledReason={busy ? 'Wait for the answers to finish' : 'Nothing to export yet'}
           build={() => ({
             title: 'Model comparison',
             settings,
             modelIds: chat.order,
             models,
-            sections: chat.rounds.map((r, i) => ({
-              heading: `Turn ${i + 1}`,
-              prompt: r.prompt,
-              answers: r.answers,
-              note: r.vote ? `Blind vote winner: ${r.vote.winnerId ? nameOf(r.vote.winnerId) : 'tie'}` : undefined,
-            })),
+            sections: chat.rounds.map((r, i) => ({ heading: `Turn ${i + 1}`, prompt: r.prompt, answers: r.answers })),
           })}
         />
         <button className="small" onClick={onNewChat} disabled={busy || chat.rounds.length === 0}>
@@ -155,22 +172,18 @@ export function CompareView(props: Props) {
       ) : (
         <>
           <ColumnHeaders labels={labels} />
-          <div className="scroll" ref={scrollRef}>
-            {chat.rounds.length === 0 && (
-              <div className="empty-state">
-                <p className="muted">
-                  {chat.order.length === 1
-                    ? 'One model selected. Add another to compare, or just chat.'
-                    : chat.blind
-                      ? 'Blind mode: columns are shuffled and names are hidden until you vote.'
-                      : 'Send a prompt to start. Each model keeps its own conversation history.'}
-                </p>
-              </div>
-            )}
-            {chat.rounds.map((round, i) => {
-              const allDone = chat.order.every((id) => isFinished(round.answers[id]));
-              const showVote = hidden && i === lastIndex && allDone && chat.order.length >= 2;
-              return (
+          <div className="scroll-wrap">
+            <div className="scroll" ref={scrollRef} tabIndex={-1}>
+              {chat.rounds.length === 0 && (
+                <div className="empty-state">
+                  <p className="muted">
+                    {chat.order.length === 1
+                      ? 'One model selected. Add another to compare, or just chat.'
+                      : 'Send a prompt to start. Each model keeps its own conversation history, so follow-ups work.'}
+                  </p>
+                </div>
+              )}
+              {chat.rounds.map((round, i) => (
                 <RoundView
                   key={i}
                   prompt={round.prompt}
@@ -178,38 +191,16 @@ export function CompareView(props: Props) {
                   answers={round.answers}
                   mode={round.mode}
                   advanced={advanced}
-                  hideIdentity={hidden}
+                  hideIdentity={false}
                   hideThinking={settings.hideThinking}
-                  footer={
-                    showVote ? (
-                      <div className="vote-bar">
-                        <span>Which answer is best?</span>
-                        {chat.order.map((id, idx) => (
-                          <button key={id} onClick={() => vote(id)}>
-                            Model {LETTERS[idx]}
-                          </button>
-                        ))}
-                        <button className="ghost" onClick={() => vote(null)}>
-                          Tie
-                        </button>
-                        <button className="ghost" onClick={() => setChat((c) => ({ ...c, revealed: true }))}>
-                          Reveal without voting
-                        </button>
-                      </div>
-                    ) : round.vote ? (
-                      <div className="vote-result small">
-                        You voted:{' '}
-                        <strong>
-                          {round.vote.winnerId
-                            ? `${LETTERS[chat.order.indexOf(round.vote.winnerId)]} · ${nameOf(round.vote.winnerId)}`
-                            : 'Tie'}
-                        </strong>
-                      </div>
-                    ) : null
-                  }
                 />
-              );
-            })}
+              ))}
+            </div>
+            {showJump && (
+              <button className="jump" onClick={jumpToLatest}>
+                ↓ Jump to latest
+              </button>
+            )}
           </div>
         </>
       )}

@@ -1,5 +1,6 @@
 import { api, streamChat } from './api';
 import type { Answer, ChatMessage, ConcreteMode, ModelInfo, Round, RunMode, Settings } from './types';
+import { estimateBytes } from './util';
 
 export type AnswerPatch = Partial<Answer> | ((prev: Answer) => Partial<Answer>);
 export type UpdateAnswer = (modelId: string, patch: AnswerPatch) => void;
@@ -19,10 +20,15 @@ export function applyPatch(prev: Answer, patch: AnswerPatch): Answer {
  * Auto mode runs models side by side when they all fit in the memory budget,
  * otherwise one at a time.
  */
-export function effectiveMode(runMode: RunMode, models: ModelInfo[], budgetBytes: number | undefined): ConcreteMode {
+export function effectiveMode(
+  runMode: RunMode,
+  models: ModelInfo[],
+  budgetBytes: number | undefined,
+  ctxSize: number,
+): ConcreteMode {
   if (runMode !== 'auto') return runMode;
   if (budgetBytes === undefined) return 'sequential';
-  const total = models.reduce((sum, m) => sum + m.estimateBytes, 0);
+  const total = models.reduce((sum, m) => sum + estimateBytes(m.sizeBytes, ctxSize), 0);
   return total <= budgetBytes ? 'parallel' : 'sequential';
 }
 
@@ -43,6 +49,7 @@ function requestSettings(s: Settings): Partial<Settings> {
     temperature: s.temperature,
     topP: s.topP,
     maxTokens: s.maxTokens,
+    ctxSize: s.ctxSize,
     thinking: s.thinking,
   };
 }
@@ -65,8 +72,8 @@ export async function runOne(
       { modelId: id, messages: target.messages, settings: requestSettings(settings), exclusive },
       {
         onStatus: (s) => {
-          if (s.state === 'loading') update(id, { phase: 'loading' });
-          if (s.state === 'generating') update(id, { phase: 'generating' });
+          if (s.state === 'loading') update(id, { phase: 'loading', restarting: !!s.restart });
+          if (s.state === 'generating') update(id, { phase: 'generating', restarting: false });
         },
         onReasoning: (text) => update(id, (a) => ({ reasoning: a.reasoning + text })),
         onToken: (text) => update(id, (a) => ({ content: a.content + text })),

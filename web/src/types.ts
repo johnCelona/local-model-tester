@@ -5,7 +5,6 @@ export interface ModelInfo {
   sizeBytes: number;
   quant: string | null;
   shards: number;
-  estimateBytes: number;
   loaded: boolean;
   ready: boolean;
 }
@@ -33,6 +32,8 @@ export interface Stats {
   promptTps: number | null;
   genTps: number | null;
   finishReason: string | null;
+  maxTokens: number;
+  reasoningBudget: number | null;
   nCtx: number | null;
   nCtxTrain: number | null;
   nParams: number | null;
@@ -49,6 +50,8 @@ export interface Answer {
   reasoning: string;
   stats?: Stats;
   error?: string;
+  /** Loading because launch settings (context / thinking budget) changed. */
+  restarting?: boolean;
 }
 
 export type ConcreteMode = 'parallel' | 'sequential';
@@ -58,51 +61,45 @@ export interface Round {
   prompt: string;
   answers: Record<string, Answer>;
   mode: ConcreteMode;
-  vote?: { winnerId: string | null };
 }
 
 export interface ChatState {
-  /** Column order (shuffled in blind mode). */
+  /** Column order. */
   order: string[];
-  blind: boolean;
-  revealed: boolean;
   rounds: Round[];
 }
+
+/** 'off' = skip thinking, number = cap on thinking tokens, 'unlimited' = no cap. */
+export type Thinking = 'off' | 'unlimited' | number;
 
 export interface Settings {
   systemPrompt: string;
   temperature: number;
   topP: number;
   maxTokens: number;
+  /** Context window each model is started with (holds chat + thinking + answer). */
+  ctxSize: number;
   runMode: RunMode;
-  /** Ask models to think before answering (when their template supports it). */
-  thinking: boolean;
+  thinking: Thinking;
   /** Hide the thinking text in the UI entirely. */
   hideThinking: boolean;
 }
 
-export interface Preset {
+export interface Suite {
   id: string;
   name: string;
   prompts: string[];
 }
 
-export interface LeaderboardRow {
-  id: string;
-  name: string;
-  appearances: number;
-  wins: number;
-  ties: number;
-  losses: number;
-  winRate: number;
-}
-
-export interface Vote {
+export interface SuiteResult {
   id: string;
   createdAt: string;
-  prompt: string;
-  contestants: { id: string; name: string }[];
-  winnerId: string | null;
+  suiteId: string;
+  suiteName: string;
+  models: { id: string; name: string }[];
+  /** One entry per judged prompt; winnerId null = tie. Empty if the run wasn't judged. */
+  picks: { prompt: string; winnerId: string | null }[];
+  summary: { modelId: string; avgGenTps: number | null; avgTtftMs: number | null; totalTokens: number }[];
 }
 
 export interface ChatMessage {

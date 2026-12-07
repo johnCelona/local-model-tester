@@ -24,6 +24,6 @@ export const config = {
   gpuLayers: process.env.GPU_LAYERS || '99',
   gpuBudgetFraction: num(process.env.GPU_BUDGET_FRACTION, 0.66),
   loadTimeoutMs: num(process.env.LOAD_TIMEOUT_MS, 180_000),
-  dataDir: path.join(ROOT, 'data'),
+  dataDir: path.resolve(ROOT, process.env.DATA_DIR || 'data'),
   webDist: path.join(ROOT, 'dist', 'web'),
 };

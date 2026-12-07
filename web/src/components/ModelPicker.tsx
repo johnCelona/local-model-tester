@@ -1,5 +1,5 @@
 import type { ConcreteMode, ModelInfo, RunMode, SystemInfo } from '../types';
-import { fmtBytes } from '../util';
+import { estimateBytes, fmtBytes } from '../util';
 
 interface Props {
   models: ModelInfo[];
@@ -8,14 +8,15 @@ interface Props {
   system: SystemInfo | null;
   runMode: RunMode;
   mode: ConcreteMode;
+  ctxSize: number;
   busy: boolean;
   onRefresh: () => void;
   onUnloadAll: () => void;
 }
 
-export function ModelPicker({ models, selected, onChange, system, runMode, mode, busy, onRefresh, onUnloadAll }: Props) {
+export function ModelPicker({ models, selected, onChange, system, runMode, mode, ctxSize, busy, onRefresh, onUnloadAll }: Props) {
   const chosen = models.filter((m) => selected.includes(m.id));
-  const totalEst = chosen.reduce((sum, m) => sum + m.estimateBytes, 0);
+  const totalEst = chosen.reduce((sum, m) => sum + estimateBytes(m.sizeBytes, ctxSize), 0);
   const budget = system?.budgetBytes ?? 0;
   const fits = budget > 0 && totalEst <= budget;
   const pct = budget ? Math.min(100, (totalEst / budget) * 100) : 0;
@@ -48,7 +49,7 @@ export function ModelPicker({ models, selected, onChange, system, runMode, mode,
 
       <ul className="model-list">
         {models.map((m) => {
-          const tooBig = budget > 0 && m.estimateBytes > budget;
+          const tooBig = budget > 0 && estimateBytes(m.sizeBytes, ctxSize) > budget;
           return (
             <li key={m.id}>
               <label className={`model-row ${selected.includes(m.id) ? 'checked' : ''}`} title={m.relPath}>
@@ -75,8 +76,8 @@ export function ModelPicker({ models, selected, onChange, system, runMode, mode,
             <div className={`memory-fill ${fits ? '' : 'over'}`} style={{ width: `${pct}%` }} />
           </div>
           <div className="muted small">
-            ~{fmtBytes(totalEst)} needed to load all {chosen.length} at once · budget {fmtBytes(budget)} of{' '}
-            {fmtBytes(system.totalBytes)} RAM
+            ~{fmtBytes(totalEst)} needed to load all {chosen.length} at once ({ctxSize / 1024}k context each) · budget{' '}
+            {fmtBytes(budget)} of {fmtBytes(system.totalBytes)} RAM
           </div>
           <div className="small">
             {runMode === 'auto' ? 'Auto → ' : ''}

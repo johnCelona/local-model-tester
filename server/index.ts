@@ -57,44 +57,44 @@ app.post(
   }),
 );
 
-app.get('/api/votes', route(async (_req, res) => res.json(await store.listVotes())));
+app.get('/api/suites', route(async (_req, res) => res.json(await store.listSuites())));
 app.post(
-  '/api/votes',
-  route(async (req, res) => {
-    const { prompt, contestants, winnerId } = req.body ?? {};
-    if (!Array.isArray(contestants) || contestants.length < 2) {
-      res.status(400).json({ error: 'A vote needs at least two contestants' });
-      return;
-    }
-    res.json(await store.addVote({ prompt: String(prompt ?? ''), contestants, winnerId: winnerId ?? null }));
-  }),
-);
-app.delete(
-  '/api/votes',
-  route(async (_req, res) => {
-    await store.clearVotes();
-    res.json({ ok: true });
-  }),
-);
-app.get('/api/leaderboard', route(async (_req, res) => res.json(await store.leaderboard())));
-
-app.get('/api/presets', route(async (_req, res) => res.json(await store.listPresets())));
-app.post(
-  '/api/presets',
+  '/api/suites',
   route(async (req, res) => {
     const { id, name, prompts } = req.body ?? {};
     if (typeof name !== 'string' || !Array.isArray(prompts)) {
       res.status(400).json({ error: 'name and prompts are required' });
       return;
     }
-    res.json(await store.savePreset({ id, name, prompts: prompts.map(String) }));
+    res.json(await store.saveSuite({ id, name, prompts: prompts.map(String) }));
   }),
 );
-app.post('/api/presets/reset', route(async (_req, res) => res.json(await store.resetPresets())));
+app.post('/api/suites/reset', route(async (_req, res) => res.json(await store.resetSuites())));
 app.delete(
-  '/api/presets/:id',
+  '/api/suites/:id',
   route(async (req, res) => {
-    await store.deletePreset(String(req.params.id));
+    await store.deleteSuite(String(req.params.id));
+    res.json({ ok: true });
+  }),
+);
+
+const queryId = (req: Request) => (typeof req.query.suiteId === 'string' ? req.query.suiteId : undefined);
+app.get('/api/results', route(async (req, res) => res.json(await store.listResults(queryId(req)))));
+app.post(
+  '/api/results',
+  route(async (req, res) => {
+    const { suiteId, suiteName, models, picks, summary } = req.body ?? {};
+    if (typeof suiteId !== 'string' || !Array.isArray(models) || !Array.isArray(picks)) {
+      res.status(400).json({ error: 'suiteId, models and picks are required' });
+      return;
+    }
+    res.json(await store.addResult({ suiteId, suiteName: String(suiteName ?? ''), models, picks, summary: Array.isArray(summary) ? summary : [] }));
+  }),
+);
+app.delete(
+  '/api/results',
+  route(async (req, res) => {
+    await store.clearResults(queryId(req));
     res.json({ ok: true });
   }),
 );

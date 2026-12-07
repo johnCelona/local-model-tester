@@ -56,18 +56,24 @@ export function AnswerCell({ answer, mode, advanced, hideIdentity, hideThinking,
 
       {active && !thinkingNow && (
         <div className="phase muted small">
-          <span className="spinner" /> {PHASE_LABEL[phase]}
+          <span className="spinner" />{' '}
+          {phase === 'loading' && answer.restarting ? 'Reloading model with new limits…' : PHASE_LABEL[phase]}
         </div>
       )}
       {phase === 'stopped' && <div className="phase muted small">Stopped</div>}
       {error && <pre className="error">{error}</pre>}
 
-      {stats && !advanced && (
-        <div className="stats-mini muted small">
-          {fmtTps(stats.genTps)}
-          {stats.finishReason === 'length' && <span className="warn"> · hit max tokens</span>}
+      {stats?.finishReason === 'length' && (
+        <div className="limit-notice small">
+          <strong>Cut off at the max-token limit ({stats.maxTokens.toLocaleString()}).</strong> Raise <em>Max tokens</em> in
+          Settings → Limits.
+          {reasoning.length > content.length * 2 && (
+            <> Most of the output was thinking, so a lower <em>Thinking</em> cap would leave room for the answer.</>
+          )}
         </div>
       )}
+
+      {stats && !advanced && <div className="stats-mini muted small">{fmtTps(stats.genTps)}</div>}
       {stats && advanced && <StatsPanel stats={stats} bests={bests} mode={mode} hideIdentity={hideIdentity} />}
     </div>
   );

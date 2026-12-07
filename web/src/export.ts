@@ -41,7 +41,9 @@ export function toMarkdown(input: ExportInput): string {
   out.push(`# ${input.title}`, '');
   out.push(`_Exported ${new Date().toLocaleString()} with Local Model Arena_`, '');
   out.push(
-    `**Settings:** temperature ${s.temperature} · top_p ${s.topP} · max tokens ${s.maxTokens} · thinking ${s.thinking ? 'on' : 'off'}`,
+    `**Settings:** temperature ${s.temperature} · top_p ${s.topP} · max tokens ${s.maxTokens} · context ${s.ctxSize} · thinking ${
+      s.thinking === 'off' ? 'off' : s.thinking === 'unlimited' ? 'unlimited' : `up to ${s.thinking} tokens`
+    }`,
   );
   if (s.systemPrompt.trim()) out.push('', '**System prompt:**', '', quote(s.systemPrompt.trim()));
   out.push('', '## Models', '', '| Model | Quant | File size | Parameters |', '|---|---|---|---|');

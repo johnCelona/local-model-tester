@@ -3,6 +3,17 @@ import type { Answer } from './types';
 
 export const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
 
+const GB = 1e9;
+
+/**
+ * Rough memory needed to run a model: weights, plus the KV cache for the context
+ * window, plus runtime overhead. Deliberately conservative: the real KV size
+ * depends on the model architecture.
+ */
+export function estimateBytes(fileBytes: number, ctxSize: number): number {
+  return Math.round(fileBytes * 1.05 + (ctxSize / 8192) * 0.75 * GB + 0.3 * GB);
+}
+
 export const fmtBytes = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.round(b / 1e6)} MB`);
 
 export const fmtMs = (ms: number | null | undefined) =>

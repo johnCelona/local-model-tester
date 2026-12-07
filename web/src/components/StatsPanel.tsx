@@ -6,7 +6,7 @@ interface Props {
   stats: Stats;
   bests: Bests;
   mode: ConcreteMode;
-  /** Blind mode: hide anything that would give away which model this is. */
+  /** Judging with hidden names: hide anything that would give away which model this is. */
   hideIdentity: boolean;
 }
 
@@ -29,6 +29,8 @@ export function StatsPanel({ stats: s, bests, mode, hideIdentity }: Props) {
       'Finish reason',
       s.finishReason === 'length' ? <span className="warn">hit max tokens</span> : (s.finishReason ?? '—'),
     ],
+    ['Thinking cap', s.reasoningBudget == null ? 'thinking off' : s.reasoningBudget < 0 ? 'unlimited' : `${fmtInt(s.reasoningBudget)} tokens`],
+    ['Max tokens', fmtInt(s.maxTokens)],
     ['Model load', s.cold ? `cold start, ${fmtMs(s.loadMs)}` : 'already loaded'],
     ['Run mode', mode === 'parallel' ? 'parallel (GPU shared)' : 'sequential (GPU to itself)'],
   ];
