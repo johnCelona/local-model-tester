@@ -6,9 +6,12 @@ import { config } from './config.js';
 import type { ModelInfo } from './models.js';
 
 /**
- * Process manager: one llama-server child process per loaded model, each on its
- * own port. Spawning our own processes (rather than using llama-server's router
- * mode) gives explicit control over parallel vs. one-at-a-time loading.
+ * Process manager: one llama-server child process per (model, launch config), each
+ * on its own port. Two columns that share a model and launch config share one
+ * process; a different context size or thinking cap gets its own process instead
+ * of restarting the other one. Spawning our own processes (rather than using
+ * llama-server's router mode) gives explicit control over parallel vs.
+ * one-at-a-time loading.
  */
 
 export interface ModelMeta {
@@ -36,9 +39,15 @@ export interface LaunchRequest {
   reasoningBudget: number | null;
 }
 
+/** An instance to keep when unloading: a model plus a launch request (`null` budget = any). */
+export interface KeepSpec extends LaunchRequest {
+  modelId: string;
+}
+
 const BUDGET_MESSAGE = "\n\nI have thought about this enough. I'll give my final answer now.\n";
 
 interface Instance {
+  key: string;
   model: ModelInfo;
   launch: LaunchConfig;
   port: number;
@@ -50,7 +59,9 @@ interface Instance {
   startedAt: number;
 }
 
+/** Keyed by `modelId|ctxSize|reasoningBudget`. */
 const instances = new Map<string, Instance>();
+const keyOf = (modelId: string, launch: LaunchConfig) => `${modelId}|${launch.ctxSize}|${launch.reasoningBudget}`;
 const reservedPorts = new Set<number>();
 const PID_FILE = path.join(config.dataDir, 'llama-pids.json');
 
@@ -203,6 +214,7 @@ async function fetchMeta(port: number): Promise<ModelMeta> {
 
 function start(model: ModelInfo, launch: LaunchConfig): Instance {
   const inst: Instance = {
+    key: keyOf(model.id, launch),
     model,
     launch,
     port: 0,
@@ -266,7 +278,7 @@ function start(model: ModelInfo, launch: LaunchConfig): Instance {
     failed.catch(() => {});
 
     proc.once('exit', () => {
-      if (instances.get(model.id) === inst) instances.delete(model.id);
+      if (instances.get(inst.key) === inst) instances.delete(inst.key);
       savePids();
     });
     savePids();
@@ -282,13 +294,13 @@ function start(model: ModelInfo, launch: LaunchConfig): Instance {
     void stop(inst);
   });
 
-  instances.set(model.id, inst);
+  instances.set(inst.key, inst);
   return inst;
 }
 
 function stop(inst: Instance): Promise<void> {
   inst.stopped = true;
-  if (instances.get(inst.model.id) === inst) instances.delete(inst.model.id);
+  if (instances.get(inst.key) === inst) instances.delete(inst.key);
   const proc = inst.proc;
   if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
     savePids();
@@ -305,29 +317,6 @@ function stop(inst: Instance): Promise<void> {
   });
 }
 
-/**
- * Make sure a model is running and return its port. With `exclusive`, every
- * other model is unloaded first (and fully exited) so memory is freed before
- * the next one loads.
- */
-export async function ensureLoaded(
-  model: ModelInfo,
-  request: LaunchRequest,
-  opts: { exclusive?: boolean } = {},
-): Promise<LoadInfo & { cold: boolean; launch: LaunchConfig }> {
-  if (opts.exclusive) await unloadExcept([model.id]);
-  const existing = instances.get(model.id);
-  if (existing && matches(existing.launch, request)) {
-    const wasReady = existing.isReady;
-    const info = await existing.ready;
-    return { ...info, cold: !wasReady, launch: existing.launch };
-  }
-  if (existing) await stop(existing); // launch settings changed: restart with the new ones
-  const launch: LaunchConfig = { ctxSize: request.ctxSize, reasoningBudget: request.reasoningBudget ?? -1 };
-  const info = await start(model, launch).ready;
-  return { ...info, cold: true, launch };
-}
-
 function matches(running: LaunchConfig, request: LaunchRequest): boolean {
   return (
     running.ctxSize === request.ctxSize &&
@@ -335,27 +324,66 @@ function matches(running: LaunchConfig, request: LaunchRequest): boolean {
   );
 }
 
-/** 'ready' if loaded with compatible settings, 'restart' if loaded with different ones, else 'cold'. */
+const instancesOf = (modelId: string) => [...instances.values()].filter((i) => i.model.id === modelId);
+
+/** A running (or starting) instance of the model that can serve this request. Ready ones are preferred. */
+function findInstance(modelId: string, request: LaunchRequest): Instance | undefined {
+  const candidates = instancesOf(modelId).filter((i) => matches(i.launch, request));
+  return candidates.find((i) => i.isReady) ?? candidates[0];
+}
+
+/**
+ * Make sure a model is running with a compatible launch config and return its
+ * port. With `exclusive`, every other instance (other models, and other configs
+ * of this model) is unloaded first and fully exited, so memory is freed before
+ * the next one loads.
+ */
+export async function ensureLoaded(
+  model: ModelInfo,
+  request: LaunchRequest,
+  opts: { exclusive?: boolean } = {},
+): Promise<LoadInfo & { cold: boolean; launch: LaunchConfig }> {
+  if (opts.exclusive) await unloadExcept([{ modelId: model.id, ...request }]);
+  const existing = findInstance(model.id, request);
+  if (existing) {
+    const wasReady = existing.isReady;
+    const info = await existing.ready;
+    return { ...info, cold: !wasReady, launch: existing.launch };
+  }
+  const launch: LaunchConfig = { ctxSize: request.ctxSize, reasoningBudget: request.reasoningBudget ?? -1 };
+  const info = await start(model, launch).ready;
+  return { ...info, cold: true, launch };
+}
+
+/**
+ * 'ready' if a compatible instance is loaded; 'restart' if the model is only
+ * loaded with other launch settings (a new instance will start); else 'cold'.
+ */
 export function loadState(id: string, request: LaunchRequest): 'ready' | 'restart' | 'cold' {
-  const inst = instances.get(id);
-  if (!inst) return 'cold';
-  if (!matches(inst.launch, request)) return 'restart';
-  return inst.isReady ? 'ready' : 'cold';
+  const inst = findInstance(id, request);
+  if (inst) return inst.isReady ? 'ready' : 'cold';
+  return instancesOf(id).length > 0 ? 'restart' : 'cold';
 }
 
+/** Unload every instance of these models. */
 export async function unload(ids: string[]): Promise<void> {
-  await Promise.all(ids.map((id) => instances.get(id)).filter(Boolean).map((inst) => stop(inst!)));
+  const idSet = new Set(ids);
+  await Promise.all([...instances.values()].filter((i) => idSet.has(i.model.id)).map((i) => stop(i)));
 }
 
-export async function unloadExcept(keep: string[]): Promise<void> {
-  const keepSet = new Set(keep);
-  await Promise.all([...instances.values()].filter((i) => !keepSet.has(i.model.id)).map((i) => stop(i)));
+/** Unload every instance that no keep spec matches. */
+export async function unloadExcept(keep: KeepSpec[]): Promise<void> {
+  const kept = (i: Instance) => keep.some((k) => k.modelId === i.model.id && matches(i.launch, k));
+  await Promise.all([...instances.values()].filter((i) => !kept(i)).map((i) => stop(i)));
 }
 
 export function status() {
   return [...instances.values()].map((i) => ({
     id: i.model.id,
     name: i.model.name,
+    key: i.key,
+    ctxSize: i.launch.ctxSize,
+    reasoningBudget: i.launch.reasoningBudget,
     port: i.port,
     pid: i.proc?.pid ?? null,
     ready: i.isReady,

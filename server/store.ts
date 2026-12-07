@@ -75,7 +75,8 @@ export interface SuiteResult {
   createdAt: string;
   suiteId: string;
   suiteName: string;
-  models: { id: string; name: string }[];
+  /** One entry per contestant. `snapshot` (profile, model, settings) is missing on results saved before profiles existed. */
+  models: { id: string; name: string; snapshot?: Snapshot }[];
   /** One entry per judged prompt. winnerId null = tie. Empty when the run wasn't judged. */
   picks: { prompt: string; winnerId: string | null }[];
   /** Per-model speed summary for the run. */
@@ -98,3 +99,163 @@ export const addResult = (input: Omit<SuiteResult, 'id' | 'createdAt'>) =>
 
 export const clearResults = (suiteId?: string) =>
   locked(async () => writeJson('results.json', suiteId ? (await listResults()).filter((r) => r.suiteId !== suiteId) : []));
+
+// ---------------------------------------------------------------- profiles
+
+export type Thinking = 'off' | 'unlimited' | number;
+
+export interface ProfileSettings {
+  systemPrompt: string;
+  temperature: number;
+  topP: number;
+  maxTokens: number;
+  ctxSize: number;
+  thinking: Thinking;
+}
+
+export interface Profile {
+  id: string;
+  name: string;
+  /** null only for the built-in Default profile, whose columns pick their own model. */
+  modelId: string | null;
+  settings: ProfileSettings;
+  /** Missing on the built-in Default until it is first saved (the UI uses that to migrate old settings). */
+  updatedAt?: string;
+}
+
+export const DEFAULT_PROFILE_ID = 'default';
+
+const DEFAULT_SETTINGS: ProfileSettings = {
+  systemPrompt: '',
+  temperature: 0.7,
+  topP: 0.95,
+  maxTokens: 2048,
+  ctxSize: config.ctxSize,
+  thinking: 1024,
+};
+
+const builtInDefault = (): Profile => ({ id: DEFAULT_PROFILE_ID, name: 'Default', modelId: null, settings: { ...DEFAULT_SETTINGS } });
+
+const finite = (v: unknown, fallback: number) => (typeof v === 'number' && Number.isFinite(v) ? v : fallback);
+
+function cleanSettings(raw: unknown): ProfileSettings {
+  const s = (raw ?? {}) as Partial<ProfileSettings>;
+  const thinking: Thinking =
+    s.thinking === 'off' || s.thinking === 'unlimited' ? s.thinking : Math.max(0, Math.round(finite(s.thinking, 1024)));
+  return {
+    systemPrompt: typeof s.systemPrompt === 'string' ? s.systemPrompt : '',
+    temperature: finite(s.temperature, DEFAULT_SETTINGS.temperature),
+    topP: finite(s.topP, DEFAULT_SETTINGS.topP),
+    maxTokens: Math.max(16, Math.round(finite(s.maxTokens, DEFAULT_SETTINGS.maxTokens))),
+    ctxSize: Math.max(2048, Math.round(finite(s.ctxSize, DEFAULT_SETTINGS.ctxSize))),
+    thinking,
+  };
+}
+
+/** Every profile, with the built-in Default always first. */
+export const listProfiles = async (): Promise<Profile[]> => {
+  const all = await readJson<Profile[]>('profiles.json', () => []);
+  const def = all.find((p) => p.id === DEFAULT_PROFILE_ID) ?? builtInDefault();
+  return [def, ...all.filter((p) => p.id !== DEFAULT_PROFILE_ID)];
+};
+
+export const saveProfile = (input: Partial<Profile> & { name: string; settings: unknown }) =>
+  locked(async () => {
+    const all = await listProfiles();
+    const isDefault = input.id === DEFAULT_PROFILE_ID;
+    const profile: Profile = {
+      id: input.id || randomUUID(),
+      name: isDefault ? 'Default' : input.name.trim() || 'Untitled profile',
+      modelId: isDefault ? null : typeof input.modelId === 'string' && input.modelId ? input.modelId : null,
+      settings: cleanSettings(input.settings),
+      updatedAt: new Date().toISOString(),
+    };
+    const idx = all.findIndex((p) => p.id === profile.id);
+    if (idx >= 0) all[idx] = profile;
+    else all.push(profile);
+    await writeJson('profiles.json', all);
+    return profile;
+  });
+
+export const deleteProfile = (id: string) =>
+  locked(async () => {
+    if (id === DEFAULT_PROFILE_ID) return;
+    await writeJson('profiles.json', (await listProfiles()).filter((p) => p.id !== id));
+  });
+
+// ---------------------------------------------------------------- saved chats
+
+export interface Snapshot {
+  profileId: string;
+  profileName: string;
+  modelId: string;
+  modelName: string;
+  settings: ProfileSettings;
+}
+
+export interface SavedTurn {
+  prompt: string;
+  answer: { content: string; reasoning: string; stats?: unknown };
+  snapshot: Snapshot;
+  mode?: 'parallel' | 'sequential';
+}
+
+export interface SavedChat {
+  id: string;
+  name: string;
+  createdAt: string;
+  forkedFrom?: { id: string; name: string };
+  turns: SavedTurn[];
+}
+
+export interface SavedChatSummary extends Omit<SavedChat, 'turns'> {
+  turnCount: number;
+  firstPrompt: string;
+  /** From the last turn: what the chat was running on when it was saved. */
+  profileName: string;
+  modelName: string;
+}
+
+const readChats = () => readJson<SavedChat[]>('chats.json', () => []);
+
+export const listChatSummaries = async (): Promise<SavedChatSummary[]> =>
+  (await readChats())
+    .map(({ turns, ...meta }) => ({
+      ...meta,
+      turnCount: turns.length,
+      firstPrompt: turns[0]?.prompt ?? '',
+      profileName: turns.at(-1)?.snapshot?.profileName ?? '',
+      modelName: turns.at(-1)?.snapshot?.modelName ?? '',
+    }))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+export const getChat = async (id: string) => (await readChats()).find((c) => c.id === id);
+
+/** Always creates a new entry: saved chats are never modified except for their name. */
+export const addChat = (input: { name: string; forkedFrom?: unknown; turns: unknown[] }) =>
+  locked(async () => {
+    const all = await readChats();
+    const fork = input.forkedFrom as { id?: unknown; name?: unknown } | undefined;
+    const chat: SavedChat = {
+      id: randomUUID(),
+      name: input.name.trim() || 'Untitled chat',
+      createdAt: new Date().toISOString(),
+      ...(fork && typeof fork.id === 'string' ? { forkedFrom: { id: fork.id, name: String(fork.name ?? '') } } : {}),
+      turns: input.turns as SavedTurn[],
+    };
+    all.push(chat);
+    await writeJson('chats.json', all);
+    return chat;
+  });
+
+export const renameChat = (id: string, name: string) =>
+  locked(async () => {
+    const all = await readChats();
+    const chat = all.find((c) => c.id === id);
+    if (!chat) return undefined;
+    chat.name = name.trim();
+    await writeJson('chats.json', all);
+    return chat;
+  });
+
+export const deleteChat = (id: string) => locked(async () => writeJson('chats.json', (await readChats()).filter((c) => c.id !== id)));

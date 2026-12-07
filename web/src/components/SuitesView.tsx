@@ -1,19 +1,26 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
-import { applyPatch, emptyAnswer, runOne, runRound, type UpdateAnswer } from '../runner';
-import { describeResult, standings, summarize, type SuiteRunItem } from '../suites';
-import type { ConcreteMode, ModelInfo, Settings, Suite, SuiteResult } from '../types';
+import { applyPatch, emptyAnswer, runOne, runRound, type Target, type UpdateAnswer } from '../runner';
+import { contestantLabel, describeResult, standings, summarize, type SuiteRunItem } from '../suites';
+import type { ConcreteMode, ModelInfo, Snapshot, Suite, SuiteResult } from '../types';
 import { fmtBytes, isFinished, LETTERS, shuffle, useStored } from '../util';
 import { ExportMenu } from './ExportMenu';
 import { ColumnHeaders, RoundView } from './RoundView';
 import { Scorecard } from './Scorecard';
 import { SuiteEditor } from './SuiteEditor';
 
+/** One column of a suite run: a lane's profile, model and settings at the time of the run. */
+export interface Contestant {
+  id: string;
+  snapshot: Snapshot;
+}
+
 interface Props {
   models: Map<string, ModelInfo>;
-  selected: string[];
-  settings: Settings;
+  /** The current Compare lanes, as contestants. */
+  contestants: Contestant[];
   mode: ConcreteMode;
+  hideThinking: boolean;
   advanced: boolean;
   busy: boolean;
   setBusy: (busy: boolean) => void;
@@ -22,7 +29,10 @@ interface Props {
 
 interface SuiteRun {
   suite: Suite;
+  /** Contestant ids in column order. */
   modelIds: string[];
+  /** Kept with the run so "Run again" reuses the same profiles and settings. */
+  contestants: Contestant[];
   mode: ConcreteMode;
   judge: boolean;
   hideNames: boolean;
@@ -32,7 +42,7 @@ interface SuiteRun {
   saved: boolean;
 }
 
-export function SuitesView({ models, selected, settings, mode, advanced, busy, setBusy, onRunFinished }: Props) {
+export function SuitesView({ models, contestants: laneContestants, mode, hideThinking, advanced, busy, setBusy, onRunFinished }: Props) {
   const [suites, setSuites] = useState<Suite[]>([]);
   const [results, setResults] = useState<SuiteResult[]>([]);
   const [selectedId, setSelectedId] = useState('');
@@ -44,7 +54,11 @@ export function SuitesView({ models, selected, settings, mode, advanced, busy, s
   const abortRef = useRef<AbortController | null>(null);
 
   const suite = suites.find((s) => s.id === selectedId);
-  const nameOf = (id: string) => models.get(id)?.name ?? id.split('/').pop() ?? id;
+  const snapOf = (id: string) => run?.contestants.find((c) => c.id === id)?.snapshot;
+  const nameOf = (id: string) => {
+    const snap = snapOf(id);
+    return snap ? contestantLabel(snap) : id;
+  };
 
   const reload = async (preferId?: string) => {
     try {
@@ -69,13 +83,20 @@ export function SuitesView({ models, selected, settings, mode, advanced, busy, s
 
   // ------------------------------------------------------------ running
 
-  async function start(s: Suite) {
-    if (busy || selected.length === 0) return;
-    const judging = judge && selected.length >= 2;
-    const modelIds = judging && hideNames ? shuffle(selected) : [...selected];
+  async function start(s: Suite, contestants: Contestant[], mode: ConcreteMode) {
+    if (busy || contestants.length === 0) return;
+    const judging = judge && contestants.length >= 2;
+    const ids = contestants.map((c) => c.id);
+    const modelIds = judging && hideNames ? shuffle(ids) : ids;
+    const byId = new Map(contestants.map((c) => [c.id, c.snapshot]));
+    const target = (id: string, prompt: string): Target => {
+      const snap = byId.get(id)!;
+      return { key: id, modelId: snap.modelId, settings: snap.settings, messages: [{ role: 'user', content: prompt }] };
+    };
     setRun({
       suite: s,
       modelIds,
+      contestants,
       mode,
       judge: judging,
       hideNames: judging && hideNames,
@@ -94,7 +115,6 @@ export function SuitesView({ models, selected, settings, mode, advanced, busy, s
           items[i] = { ...items[i], answers: { ...items[i].answers, [id]: applyPatch(items[i].answers[id] ?? emptyAnswer(), patch) } };
           return { ...r, items };
         });
-    const fresh = (prompt: string) => [{ role: 'user' as const, content: prompt }];
 
     const ctrl = new AbortController();
     abortRef.current = ctrl;
@@ -103,13 +123,18 @@ export function SuitesView({ models, selected, settings, mode, advanced, busy, s
       if (mode === 'parallel') {
         // Prompt by prompt, every model at once.
         for (let i = 0; i < s.prompts.length; i++) {
-          await runRound(modelIds.map((modelId) => ({ modelId, messages: fresh(s.prompts[i]) })), settings, 'parallel', ctrl.signal, updateFor(i));
+          await runRound(
+            modelIds.map((id) => target(id, s.prompts[i])),
+            'parallel',
+            ctrl.signal,
+            updateFor(i),
+          );
         }
       } else {
         // Model by model, so each model loads only once for the whole suite.
-        for (const modelId of modelIds) {
+        for (const id of modelIds) {
           for (let i = 0; i < s.prompts.length; i++) {
-            await runOne({ modelId, messages: fresh(s.prompts[i]) }, settings, true, ctrl.signal, updateFor(i));
+            await runOne(target(id, s.prompts[i]), true, ctrl.signal, updateFor(i));
           }
         }
       }
@@ -144,7 +169,7 @@ export function SuitesView({ models, selected, settings, mode, advanced, busy, s
       .saveResult({
         suiteId: run.suite.id,
         suiteName: run.suite.name,
-        models: run.modelIds.map((id) => ({ id, name: nameOf(id) })),
+        models: run.modelIds.map((id) => ({ id, name: nameOf(id), snapshot: snapOf(id) })),
         picks: run.judge ? run.items.filter((it) => it.pick !== undefined).map((it) => ({ prompt: it.prompt, winnerId: it.pick ?? null })) : [],
         summary: summary.map(({ modelId, avgGenTps, avgTtftMs, totalTokens }) => ({ modelId, avgGenTps, avgTtftMs, totalTokens })),
       })
@@ -221,8 +246,7 @@ export function SuitesView({ models, selected, settings, mode, advanced, busy, s
                 filename={`suite-${run.suite.name.toLowerCase().replace(/\W+/g, '-')}`}
                 build={() => ({
                   title: `Test suite: ${run.suite.name}`,
-                  settings,
-                  modelIds: run.modelIds,
+                  columns: run.modelIds.map((id) => ({ key: id, title: nameOf(id), modelId: snapOf(id)?.modelId, settings: snapOf(id)?.settings })),
                   models,
                   sections: run.items.map((it, i) => ({
                     heading: `Prompt ${i + 1}`,
@@ -235,7 +259,12 @@ export function SuitesView({ models, selected, settings, mode, advanced, busy, s
               <button className="small" onClick={() => setRun({ ...run, showScorecard: false })}>
                 Review answers
               </button>
-              <button className="primary small" onClick={() => void start(run.suite)} disabled={busy || selected.length === 0}>
+              <button
+                className="primary small"
+                onClick={() => void start(run.suite, run.contestants, run.mode)}
+                disabled={busy}
+                title="Run the suite again with the same profiles and settings"
+              >
                 Run again
               </button>
             </>
@@ -288,7 +317,8 @@ export function SuitesView({ models, selected, settings, mode, advanced, busy, s
             </div>
             <ColumnHeaders
               labels={run.modelIds.map((id, i) => {
-                const m = models.get(id);
+                const snap = snapOf(id);
+                const m = snap ? models.get(snap.modelId) : undefined;
                 return {
                   key: id,
                   title: label(id, i),
@@ -305,7 +335,7 @@ export function SuitesView({ models, selected, settings, mode, advanced, busy, s
                 mode={run.mode}
                 advanced={advanced}
                 hideIdentity={namesHidden}
-                hideThinking={settings.hideThinking}
+                hideThinking={hideThinking}
                 footer={
                   run.judge && (
                     <div className="vote-bar">
@@ -338,13 +368,13 @@ export function SuitesView({ models, selected, settings, mode, advanced, busy, s
   // ------------------------------------------------------------ render: suite list
 
   const suiteStandings = suite ? standings(resultsBySuite.get(suite.id) ?? []) : [];
-  const canJudge = selected.length >= 2;
+  const canJudge = laneContestants.length >= 2;
 
   return (
     <div className="view suites">
       <div className="toolbar">
         <h2>Test suites</h2>
-        <span className="muted small">Run the same prompts through every selected model and score the answers.</span>
+        <span className="muted small">Run the same prompts through every Compare column and score the answers.</span>
         <div className="spacer" />
         <button className="ghost small" onClick={() => void restoreBuiltIns()} disabled={busy}>
           Restore built-in suites
@@ -392,7 +422,7 @@ export function SuitesView({ models, selected, settings, mode, advanced, busy, s
             </ol>
 
             <div className="run-options">
-              <label className="check inline" title={canJudge ? '' : 'Select at least two models to judge'}>
+              <label className="check inline" title={canJudge ? '' : 'Add at least two Compare columns to judge'}>
                 <input type="checkbox" checked={judge && canJudge} disabled={!canJudge} onChange={(e) => setJudge(e.target.checked)} />
                 <span>Pick the best answer for each prompt</span>
               </label>
@@ -406,11 +436,15 @@ export function SuitesView({ models, selected, settings, mode, advanced, busy, s
                 <span>Hide model names while judging</span>
               </label>
               <div className="spacer" />
-              <button className="primary" disabled={busy || selected.length === 0} onClick={() => void start(suite)}>
-                Run on {selected.length} model{selected.length === 1 ? '' : 's'}
+              <button className="primary" disabled={busy || laneContestants.length === 0} onClick={() => void start(suite, laneContestants, mode)}>
+                Run on {laneContestants.length} column{laneContestants.length === 1 ? '' : 's'}
               </button>
             </div>
-            {selected.length === 0 && <p className="muted small">Select models on the left first.</p>}
+            <p className="muted small">
+              {laneContestants.length === 0
+                ? 'Add columns in Compare first.'
+                : `Uses the Compare columns’ profiles and current settings: ${laneContestants.map((c) => contestantLabel(c.snapshot)).join(', ')}.`}
+            </p>
 
             <div className="panel-head standings-head">
               <h3>Standings for this suite</h3>
@@ -427,7 +461,7 @@ export function SuitesView({ models, selected, settings, mode, advanced, busy, s
                 <thead>
                   <tr>
                     <th>#</th>
-                    <th>Model</th>
+                    <th>Profile · Model</th>
                     <th>Win rate</th>
                     <th>Wins</th>
                     <th>Ties</th>

@@ -1,31 +1,48 @@
 # Local Model Arena
 
-Compare local LLMs side by side in your browser. Pick two or more GGUF models on your machine, send one prompt,
-and watch every model answer at once, with speed stats and repeatable, scored test suites.
+Compare local LLMs side by side in your browser. Set up two or more columns, each running a GGUF model on your
+machine with its own settings, send one prompt, and watch every column answer at once, with speed stats, saved
+chats and repeatable, scored test suites.
 
 Everything runs on your own hardware through [llama.cpp](https://github.com/ggml-org/llama.cpp). Nothing is
 sent to a cloud service.
 
 ## Features
 
-- **Side-by-side multi-turn chat.** One prompt goes to every selected model. Each model keeps its own
+- **Side-by-side multi-turn chat in columns.** One prompt goes to every column. Each column keeps its own
   conversation history, so you can ask follow-ups. Answers stream live, with Markdown, code and math rendering.
+  The chips under the text box set each column's profile: switch one at any time, mid-chat, and the new model
+  receives that column's full history (like switching models in a chat app). **+ Add column** adds another and ✕
+  removes one.
+- **Profiles.** A profile is a saved model plus its settings (system prompt, temperature, top-p, max tokens,
+  context window, thinking cap). Manage them in the **Profiles** tab: create, duplicate, delete, and *Use in
+  Compare*. The built-in **Default** profile has no fixed model, so a column using it picks its model from the chip.
+- **Per-column settings editor.** Click a column (its header or chip) and the sidebar edits that column. Changes
+  are drafts, marked with a dot: **Save to profile** (or **Update Default**), **Save as new profile…**, or
+  **↺ Revert**. *Link all columns* applies each change to every column at once.
+- **Settings-change markers.** When a column's profile, model or settings change between turns, a thin ⚙ line
+  appears above that answer. Hover it to see exactly what changed (before → after).
+- **Saved chats (History).** Nothing is saved automatically. Press 💾 on a column header to save that column's
+  chat, including thinking, stats and the settings behind each answer. The **History** tab lists saved chats:
+  search, read the transcript, rename, delete, or **Continue**, which opens a new unsaved chat that picks up from
+  there. Saving a continued chat creates a new entry marked "forked from …"; the original is never changed.
 - **Advanced stats** (toggle in the top bar): generation speed and prompt-processing speed in tokens/sec, time to
   first token, total time, token counts (including prompt-cache hits), cold vs. warm load time, thinking cap,
   parameter count, quantization, file size and context size. The best value in each round is highlighted with ★.
-- **Shared settings.** System prompt, temperature, top-p and run mode are applied identically to every model, so
-  the comparison is fair.
 - **Limits you control.** Max tokens per answer (1k–16k, or a custom value), the context window (4k–32k), and a
   **thinking cap** for reasoning models. When the cap is reached, llama.cpp makes the model stop thinking and
   answer, so a model that is going in circles can't use up the whole answer budget. If an answer is cut off, the
-  app tells you which setting to raise.
+  app tells you which setting to raise. Limits are part of each profile, so columns can differ.
 - **Test suites with scorecards.** Run a set of prompts (coding, reasoning, writing, and more, or your own)
-  through every model. Pick the best answer for each prompt, with names optionally hidden while you judge, and
-  get a scorecard of wins, speed and cut-offs. Each suite keeps its own standings, because a model that wins at
-  coding may lose at writing. Export any comparison or run as Markdown, which renders well on GitHub, or as JSON.
-- **Memory-aware run mode.** Each model's memory use is estimated for the chosen context window and compared with
-  your RAM. **Auto** runs models in parallel when they fit, or one at a time (load → answer → unload) when they
-  don't. You can also force either mode.
+  through every Compare column, using each column's profile and current settings. **Run again** reuses exactly the
+  same profiles and settings. Pick the best answer for each prompt, with names optionally hidden while you judge, and
+  get a scorecard of wins, speed and cut-offs. Each suite keeps its own standings per "Profile · Model", because
+  a model that wins at coding may lose at writing. Export any comparison or run as Markdown, which renders well on GitHub, or as JSON.
+- **Memory-aware run mode.** The memory needed by the columns' distinct model processes is estimated for their
+  context windows and compared with your RAM. **Auto** runs columns in parallel when they fit, or one at a time
+  (load → answer → unload) when they don't. You can also force either mode in the sidebar's **Run** section.
+- **Model library.** The sidebar lists every model found with its quantization, size, load state and an
+  **Unload** button.
 
 ## Requirements
 
@@ -46,10 +63,11 @@ cp .env.example .env      # then set MODELS_DIR to the folder holding your .gguf
 npm run dev
 ```
 
-Open **http://localhost:5173**, tick two or more models, and send a prompt.
+Open **http://localhost:5173**, pick a model for column A with the chip under the text box, press
+**+ Add column** for a second one, and send a prompt.
 
 The first message to each model takes a few seconds because the model is loading into memory. After that it
-stays loaded until you switch models, press **Unload all**, or stop the app. Stopping the app with Ctrl+C also
+stays loaded until no column needs it any more, you press **Unload** / **Unload all**, or you stop the app. Stopping the app with Ctrl+C also
 stops every model process.
 
 ### Getting models
@@ -77,12 +95,12 @@ All settings are optional environment variables, read from `.env`:
 | `MODELS_DIR` | `../models` | Folder containing `.gguf` files (relative to the project root, or absolute) |
 | `LLAMA_SERVER_BIN` | `llama-server` | Path to the llama-server binary |
 | `PORT` | `3001` | API server port. The dev UI runs on 5173 and proxies `/api` to it |
-| `LLAMA_BASE_PORT` | `8081` | First port tried for model processes (one per loaded model) |
-| `CTX_SIZE` | `8192` | Default context window, in tokens (the UI setting overrides it) |
+| `LLAMA_BASE_PORT` | `8081` | First port tried for model processes (one per loaded model + launch config) |
+| `CTX_SIZE` | `8192` | Context window of the built-in Default profile until you change it |
 | `GPU_LAYERS` | `99` | Layers offloaded to the GPU (`99` = all, `0` = CPU only) |
 | `GPU_BUDGET_FRACTION` | `0.66` | Share of RAM treated as usable when choosing parallel vs. sequential |
 | `LOAD_TIMEOUT_MS` | `180000` | How long to wait for a model to load |
-| `DATA_DIR` | `data` | Where suites and results are stored |
+| `DATA_DIR` | `data` | Where profiles, saved chats, suites and results are stored |
 
 ## Production build
 
@@ -98,16 +116,20 @@ Browser (React)  ──/api──►  Express server  ──spawns──►  lla
                  ◄──SSE───                  ◄──────────  OpenAI-compatible /v1/chat/completions (streaming)
 ```
 
-- The Node server starts one `llama-server` child process per loaded model and checks `/health` until the model
-  is ready. All children are stopped on exit. If the app crashes, leftover processes are cleaned up the next time
+- The Node server starts one `llama-server` child process per model **and launch config** (context window +
+  thinking cap) and checks `/health` until the model is ready. Columns that share a model and launch config share
+  one process; a different context or cap gets a separate process instead of restarting the other one. All children are stopped on exit. If the app crashes, leftover processes are cleaned up the next time
   it starts.
 - Replies stream to the browser as server-sent events. Thinking output is split out with
   `--reasoning-format deepseek`, so it can be collapsed separately from the answer.
 - Speed numbers come from llama.cpp's own `timings`. Time to first token and total time are measured by the
   server.
-- Context window and thinking cap are fixed when a llama-server process starts, so changing them in the UI
-  reloads the affected models on their next answer. "Thinking off" is applied per request and needs no reload.
-- Test suites and their results are stored as JSON in `data/`, which git ignores.
+- Context window and thinking cap are fixed when a llama-server process starts, so a new value starts another
+  process for that model on its next answer. In parallel mode, processes that no column needs are unloaded first;
+  in sequential mode everything else is unloaded before each answer. "Thinking off" is applied per request and can
+  use any running process of the model.
+- Profiles, saved chats, test suites and results are stored as JSON in `data/`, which git ignores. On first start,
+  the Default profile takes over the settings you used before profiles existed.
 
 ### Tips for fair benchmarks
 
@@ -131,12 +153,14 @@ server/            Express API + llama-server process manager
   chat.ts          streaming chat proxy → server-sent events + stats
   models.ts        GGUF discovery (shards, quantization, size)
   memory.ts        memory estimates and budget
-  store.ts         suites + results persistence (data/*.json)
+  store.ts         profiles, saved chats, suites + results persistence (data/*.json)
 web/src/           React UI
-  App.tsx          layout, model selection, tabs
-  runner.ts        parallel / sequential orchestration
+  App.tsx          layout, lanes (columns), profiles, tabs
+  lanes.ts         lane helpers: snapshots, settings diffs, labels
+  runner.ts        parallel / sequential orchestration, per-lane history
   suites.ts        scorecard + standings maths
-  components/      CompareView, SuitesView, Scorecard, SuiteEditor, ModelPicker, SettingsPanel, …
+  components/      CompareView, LaneChips, SettingsPanel, SettingsFields, ProfilesView, HistoryView,
+                   ModelLibrary, SuitesView, Scorecard, ChangeMarker, …
 ```
 
 ## License

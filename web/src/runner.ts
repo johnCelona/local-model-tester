@@ -1,13 +1,17 @@
-import { api, streamChat } from './api';
-import type { Answer, ChatMessage, ConcreteMode, ModelInfo, Round, RunMode, Settings } from './types';
+import { api, streamChat, type KeepSpec } from './api';
+import type { Answer, ChatMessage, ConcreteMode, Lane, ModelInfo, ProfileSettings, RunMode, Thinking, Turn } from './types';
 import { estimateBytes } from './util';
 
 export type AnswerPatch = Partial<Answer> | ((prev: Answer) => Partial<Answer>);
-export type UpdateAnswer = (modelId: string, patch: AnswerPatch) => void;
+/** `key` is the lane (or suite contestant) id the answer belongs to. */
+export type UpdateAnswer = (key: string, patch: AnswerPatch) => void;
 
 export interface Target {
+  /** Lane / contestant id; answers are reported under this key. */
+  key: string;
   modelId: string;
   messages: ChatMessage[];
+  settings: ProfileSettings;
 }
 
 export const emptyAnswer = (): Answer => ({ phase: 'queued', content: '', reasoning: '' });
@@ -16,93 +20,106 @@ export function applyPatch(prev: Answer, patch: AnswerPatch): Answer {
   return { ...prev, ...(typeof patch === 'function' ? patch(prev) : patch) };
 }
 
-/**
- * Auto mode runs models side by side when they all fit in the memory budget,
- * otherwise one at a time.
- */
-export function effectiveMode(
-  runMode: RunMode,
-  models: ModelInfo[],
-  budgetBytes: number | undefined,
-  ctxSize: number,
-): ConcreteMode {
-  if (runMode !== 'auto') return runMode;
-  if (budgetBytes === undefined) return 'sequential';
-  const total = models.reduce((sum, m) => sum + estimateBytes(m.sizeBytes, ctxSize), 0);
-  return total <= budgetBytes ? 'parallel' : 'sequential';
-}
+/** llama-server's --reasoning-budget for a thinking setting. null = thinking off (any running budget will do). */
+export const budgetOf = (thinking: Thinking): number | null =>
+  thinking === 'off' ? null : thinking === 'unlimited' ? -1 : thinking;
 
-/** The conversation one model has seen so far. Failed or empty turns are skipped. */
-export function historyFor(rounds: Round[], modelId: string): ChatMessage[] {
-  const out: ChatMessage[] = [];
-  for (const round of rounds) {
-    const answer = round.answers[modelId];
-    if (!answer?.content.trim()) continue;
-    out.push({ role: 'user', content: round.prompt }, { role: 'assistant', content: answer.content });
+/**
+ * Distinct llama-server processes needed for a set of (model, settings) pairs.
+ * Same model + context + budget share one process; "thinking off" can reuse any
+ * budget of the same model and context. Mirrors the server's matching rules.
+ */
+export function launchCombos(items: { modelId: string; settings: ProfileSettings }[]): KeepSpec[] {
+  const specs: KeepSpec[] = items.map((i) => ({ modelId: i.modelId, ctxSize: i.settings.ctxSize, reasoningBudget: budgetOf(i.settings.thinking) }));
+  const out: KeepSpec[] = [];
+  for (const s of specs.filter((x) => x.reasoningBudget !== null)) {
+    if (!out.some((o) => o.modelId === s.modelId && o.ctxSize === s.ctxSize && o.reasoningBudget === s.reasoningBudget)) out.push(s);
+  }
+  for (const s of specs.filter((x) => x.reasoningBudget === null)) {
+    if (!out.some((o) => o.modelId === s.modelId && o.ctxSize === s.ctxSize)) out.push(s);
   }
   return out;
 }
 
-function requestSettings(s: Settings): Partial<Settings> {
-  return {
-    systemPrompt: s.systemPrompt,
-    temperature: s.temperature,
-    topP: s.topP,
-    maxTokens: s.maxTokens,
-    ctxSize: s.ctxSize,
-    thinking: s.thinking,
-  };
+/** Estimated memory for loading every combo at once. Unknown models count as 0. */
+export function combosBytes(combos: KeepSpec[], models: Map<string, ModelInfo>): number {
+  return combos.reduce((sum, c) => sum + estimateBytes(models.get(c.modelId)?.sizeBytes ?? 0, c.ctxSize), 0);
 }
 
-/** Stream one model's answer, reporting progress through `update`. Never throws. */
-export async function runOne(
-  target: Target,
-  settings: Settings,
-  exclusive: boolean,
-  signal: AbortSignal,
-  update: UpdateAnswer,
-): Promise<void> {
-  const id = target.modelId;
+/**
+ * Auto mode runs models side by side when every distinct (model, ctx, budget)
+ * process fits in the memory budget, otherwise one at a time.
+ */
+export function effectiveMode(runMode: RunMode, totalBytes: number, budgetBytes: number | undefined): ConcreteMode {
+  if (runMode !== 'auto') return runMode;
+  if (budgetBytes === undefined) return 'sequential';
+  return totalBytes <= budgetBytes ? 'parallel' : 'sequential';
+}
+
+/**
+ * The conversation one lane has seen so far: its saved-chat seed, then its own
+ * answers in this chat. Failed or empty turns are skipped.
+ */
+export function historyFor(lane: Lane, turns: Turn[]): ChatMessage[] {
+  const out: ChatMessage[] = [];
+  const push = (prompt: string, content: string) => {
+    if (content.trim()) out.push({ role: 'user', content: prompt }, { role: 'assistant', content });
+  };
+  for (const t of lane.seed?.turns ?? []) push(t.prompt, t.answer.content);
+  for (const turn of turns) {
+    const answer = turn.answers[lane.id];
+    if (answer) push(turn.prompt, answer.content);
+  }
+  return out;
+}
+
+const requestSettings = (s: ProfileSettings): ProfileSettings => ({
+  systemPrompt: s.systemPrompt,
+  temperature: s.temperature,
+  topP: s.topP,
+  maxTokens: s.maxTokens,
+  ctxSize: s.ctxSize,
+  thinking: s.thinking,
+});
+
+/** Stream one target's answer, reporting progress through `update`. Never throws. */
+export async function runOne(target: Target, exclusive: boolean, signal: AbortSignal, update: UpdateAnswer): Promise<void> {
+  const key = target.key;
   if (signal.aborted) {
-    update(id, { phase: 'stopped' });
+    update(key, { phase: 'stopped' });
     return;
   }
   try {
     await streamChat(
-      { modelId: id, messages: target.messages, settings: requestSettings(settings), exclusive },
+      { modelId: target.modelId, messages: target.messages, settings: requestSettings(target.settings), exclusive },
       {
         onStatus: (s) => {
-          if (s.state === 'loading') update(id, { phase: 'loading', restarting: !!s.restart });
-          if (s.state === 'generating') update(id, { phase: 'generating', restarting: false });
+          if (s.state === 'loading') update(key, { phase: 'loading', restarting: !!s.restart });
+          if (s.state === 'generating') update(key, { phase: 'generating', restarting: false });
         },
-        onReasoning: (text) => update(id, (a) => ({ reasoning: a.reasoning + text })),
-        onToken: (text) => update(id, (a) => ({ content: a.content + text })),
-        onStats: (stats) => update(id, { stats }),
+        onReasoning: (text) => update(key, (a) => ({ reasoning: a.reasoning + text })),
+        onToken: (text) => update(key, (a) => ({ content: a.content + text })),
+        onStats: (stats) => update(key, { stats }),
       },
       signal,
     );
-    update(id, { phase: signal.aborted ? 'stopped' : 'done' });
+    update(key, { phase: signal.aborted ? 'stopped' : 'done' });
   } catch (err) {
-    if (signal.aborted) update(id, { phase: 'stopped' });
-    else update(id, { phase: 'error', error: err instanceof Error ? err.message : String(err) });
+    if (signal.aborted) update(key, { phase: 'stopped' });
+    else update(key, { phase: 'error', error: err instanceof Error ? err.message : String(err) });
   }
 }
 
 /**
- * Send one prompt to several models. Parallel: unload everything else, then
- * stream all at once. Sequential: one model at a time, each unloading the last.
+ * Send one prompt to several targets. Parallel: unload every process no target
+ * needs (keeping each target's model + launch config), then stream all at once.
+ * Sequential: one at a time, each unloading everything else.
  */
-export async function runRound(
-  targets: Target[],
-  settings: Settings,
-  mode: ConcreteMode,
-  signal: AbortSignal,
-  update: UpdateAnswer,
-): Promise<void> {
+export async function runRound(targets: Target[], mode: ConcreteMode, signal: AbortSignal, update: UpdateAnswer): Promise<void> {
   if (mode === 'parallel') {
-    await api.unload({ except: targets.map((t) => t.modelId) }).catch(() => {});
-    await Promise.all(targets.map((t) => runOne(t, settings, false, signal, update)));
+    await api.unload({ except: launchCombos(targets) }).catch(() => {});
+    await Promise.all(targets.map((t) => runOne(t, false, signal, update)));
   } else {
-    for (const t of targets) await runOne(t, settings, true, signal, update);
+    for (const t of targets) await runOne(t, true, signal, update);
   }
 }

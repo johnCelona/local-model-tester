@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { handleChat } from './chat.js';
 import { config } from './config.js';
-import { cleanupStaleProcesses, killAllSync, llamaServerVersion, status, unload, unloadExcept } from './llama.js';
+import { cleanupStaleProcesses, killAllSync, llamaServerVersion, status, unload, unloadExcept, type KeepSpec } from './llama.js';
 import { memoryBudget } from './memory.js';
 import { scanModels } from './models.js';
 import * as store from './store.js';
@@ -35,9 +35,14 @@ app.get(
 app.get(
   '/api/models',
   route(async (_req, res) => {
-    const loaded = new Map(status().map((s) => [s.id, s]));
+    const running = status();
     const models = await scanModels();
-    res.json(models.map(({ file: _file, ...m }) => ({ ...m, loaded: loaded.has(m.id), ready: loaded.get(m.id)?.ready ?? false })));
+    res.json(
+      models.map(({ file: _file, ...m }) => {
+        const mine = running.filter((s) => s.id === m.id);
+        return { ...m, loaded: mine.length > 0, ready: mine.some((s) => s.ready), instances: mine.length };
+      }),
+    );
   }),
 );
 
@@ -50,12 +55,25 @@ app.post('/api/chat', route(handleChat));
 app.post(
   '/api/unload',
   route(async (req, res) => {
-    const { ids, except } = (req.body ?? {}) as { ids?: string[]; except?: string[] };
-    if (Array.isArray(ids)) await unload(ids);
-    else await unloadExcept(Array.isArray(except) ? except : []);
+    // ids: unload every instance of these models. except: keep instances matching
+    // {modelId, ctxSize, reasoningBudget|null}; a bare model id string keeps all of that model's instances.
+    const { ids, except } = (req.body ?? {}) as { ids?: string[]; except?: unknown[] };
+    if (Array.isArray(ids)) await unload(ids.map(String));
+    else await unloadExcept(Array.isArray(except) ? except.flatMap(toKeepSpecs) : []);
     res.json(status());
   }),
 );
+
+function toKeepSpecs(e: unknown): KeepSpec[] {
+  if (typeof e === 'string') {
+    return status()
+      .filter((s) => s.id === e)
+      .map((s) => ({ modelId: e, ctxSize: s.ctxSize, reasoningBudget: s.reasoningBudget }));
+  }
+  const k = e as Partial<KeepSpec> | null;
+  if (!k || typeof k.modelId !== 'string' || typeof k.ctxSize !== 'number') return [];
+  return [{ modelId: k.modelId, ctxSize: k.ctxSize, reasoningBudget: typeof k.reasoningBudget === 'number' ? k.reasoningBudget : null }];
+}
 
 app.get('/api/suites', route(async (_req, res) => res.json(await store.listSuites())));
 app.post(
@@ -88,13 +106,91 @@ app.post(
       res.status(400).json({ error: 'suiteId, models and picks are required' });
       return;
     }
-    res.json(await store.addResult({ suiteId, suiteName: String(suiteName ?? ''), models, picks, summary: Array.isArray(summary) ? summary : [] }));
+    res.json(
+      await store.addResult({
+        suiteId,
+        suiteName: String(suiteName ?? ''),
+        models,
+        picks,
+        summary: Array.isArray(summary) ? summary : [],
+      }),
+    );
   }),
 );
 app.delete(
   '/api/results',
   route(async (req, res) => {
     await store.clearResults(queryId(req));
+    res.json({ ok: true });
+  }),
+);
+
+// ---------------------------------------------------------------- profiles
+
+app.get('/api/profiles', route(async (_req, res) => res.json(await store.listProfiles())));
+app.post(
+  '/api/profiles',
+  route(async (req, res) => {
+    const body = req.body ?? {};
+    if (typeof body.name !== 'string' || typeof body.settings !== 'object' || body.settings === null) {
+      res.status(400).json({ error: 'name and settings are required' });
+      return;
+    }
+    res.json(await store.saveProfile(body));
+  }),
+);
+app.delete(
+  '/api/profiles/:id',
+  route(async (req, res) => {
+    const id = String(req.params.id);
+    if (id === store.DEFAULT_PROFILE_ID) {
+      res.status(400).json({ error: 'The Default profile cannot be deleted' });
+      return;
+    }
+    await store.deleteProfile(id);
+    res.json({ ok: true });
+  }),
+);
+
+// ---------------------------------------------------------------- saved chats
+
+app.get('/api/chats', route(async (_req, res) => res.json(await store.listChatSummaries())));
+app.get(
+  '/api/chats/:id',
+  route(async (req, res) => {
+    const chat = await store.getChat(String(req.params.id));
+    if (!chat) res.status(404).json({ error: 'Saved chat not found' });
+    else res.json(chat);
+  }),
+);
+app.post(
+  '/api/chats',
+  route(async (req, res) => {
+    const { name, forkedFrom, turns } = req.body ?? {};
+    if (typeof name !== 'string' || !Array.isArray(turns) || turns.length === 0) {
+      res.status(400).json({ error: 'name and at least one turn are required' });
+      return;
+    }
+    res.json(await store.addChat({ name, forkedFrom, turns }));
+  }),
+);
+app.patch(
+  '/api/chats/:id',
+  route(async (req, res) => {
+    const name = req.body?.name;
+    if (typeof name !== 'string' || !name.trim()) {
+      res.status(400).json({ error: 'name is required' });
+      return;
+    }
+    const chat = await store.renameChat(String(req.params.id), name);
+    if (!chat) res.status(404).json({ error: 'Saved chat not found' });
+    else res.json(chat);
+  }),
+);
+app.delete(
+  '/api/chats/:id',
+  route(async (req, res) => {
+    await store.deleteChat(String(req.params.id));
     res.json({ ok: true });
   }),
 );

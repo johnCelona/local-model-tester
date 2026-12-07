@@ -1,4 +1,5 @@
-import type { Answer, ModelInfo, Settings, Stats } from './types';
+import { fmtThinking } from './lanes';
+import type { Answer, ModelInfo, ProfileSettings, Stats } from './types';
 import { fmtBytes, fmtInt, fmtMs, fmtParams, fmtTps } from './util';
 
 export interface ExportSection {
@@ -8,15 +9,20 @@ export interface ExportSection {
   note?: string;
 }
 
+/** One column of the export: a lane or a suite contestant. Answers are keyed by `key`. */
+export interface ExportColumn {
+  key: string;
+  title: string;
+  modelId?: string;
+  settings?: ProfileSettings;
+}
+
 export interface ExportInput {
   title: string;
-  settings: Settings;
-  modelIds: string[];
+  columns: ExportColumn[];
   models: Map<string, ModelInfo>;
   sections: ExportSection[];
 }
-
-const nameOf = (input: ExportInput, id: string) => input.models.get(id)?.name ?? id.split('/').pop() ?? id;
 
 function statsLine(s: Stats): string {
   const parts = [
@@ -36,29 +42,36 @@ const quote = (text: string) =>
     .join('\n');
 
 export function toMarkdown(input: ExportInput): string {
-  const { settings: s } = input;
   const out: string[] = [];
   out.push(`# ${input.title}`, '');
   out.push(`_Exported ${new Date().toLocaleString()} with Local Model Arena_`, '');
   out.push(
-    `**Settings:** temperature ${s.temperature} · top_p ${s.topP} · max tokens ${s.maxTokens} · context ${s.ctxSize} · thinking ${
-      s.thinking === 'off' ? 'off' : s.thinking === 'unlimited' ? 'unlimited' : `up to ${s.thinking} tokens`
-    }`,
+    '## Columns',
+    '',
+    '| Column | Quant | File size | Parameters | Temperature | Top P | Max tokens | Context | Thinking |',
+    '|---|---|---|---|---|---|---|---|---|',
   );
-  if (s.systemPrompt.trim()) out.push('', '**System prompt:**', '', quote(s.systemPrompt.trim()));
-  out.push('', '## Models', '', '| Model | Quant | File size | Parameters |', '|---|---|---|---|');
-  for (const id of input.modelIds) {
-    const m = input.models.get(id);
-    const params = input.sections.map((sec) => sec.answers[id]?.stats?.nParams).find((p) => p != null);
-    out.push(`| ${nameOf(input, id)} | ${m?.quant ?? '—'} | ${m ? fmtBytes(m.sizeBytes) : '—'} | ${fmtParams(params)} |`);
+  for (const col of input.columns) {
+    const m = col.modelId ? input.models.get(col.modelId) : undefined;
+    const s = col.settings;
+    const params = input.sections.map((sec) => sec.answers[col.key]?.stats?.nParams).find((p) => p != null);
+    out.push(
+      `| ${col.title} | ${m?.quant ?? '—'} | ${m ? fmtBytes(m.sizeBytes) : '—'} | ${fmtParams(params)} | ${s ? s.temperature : '—'} | ${
+        s ? s.topP : '—'
+      } | ${s ? s.maxTokens : '—'} | ${s ? s.ctxSize : '—'} | ${s ? fmtThinking(s.thinking) : '—'} |`,
+    );
+  }
+  for (const col of input.columns) {
+    const prompt = col.settings?.systemPrompt.trim();
+    if (prompt) out.push('', `**System prompt (${col.title}):**`, '', quote(prompt));
   }
 
   for (const sec of input.sections) {
     out.push('', `## ${sec.heading}`, '', quote(sec.prompt));
     if (sec.note) out.push('', `_${sec.note}_`);
-    for (const id of input.modelIds) {
-      const a = sec.answers[id];
-      out.push('', `### ${nameOf(input, id)}`, '');
+    for (const col of input.columns) {
+      const a = sec.answers[col.key];
+      out.push('', `### ${col.title}`, '');
       if (!a) {
         out.push('_No answer._');
         continue;
@@ -79,19 +92,18 @@ export function toJson(input: ExportInput): string {
     {
       title: input.title,
       exportedAt: new Date().toISOString(),
-      settings: input.settings,
-      models: input.modelIds.map((id) => {
-        const m = input.models.get(id);
-        return { id, name: nameOf(input, id), quant: m?.quant ?? null, sizeBytes: m?.sizeBytes ?? null };
+      columns: input.columns.map((col) => {
+        const m = col.modelId ? input.models.get(col.modelId) : undefined;
+        return { key: col.key, title: col.title, modelId: col.modelId ?? null, quant: m?.quant ?? null, sizeBytes: m?.sizeBytes ?? null, settings: col.settings ?? null };
       }),
       sections: input.sections.map((sec) => ({
         heading: sec.heading,
         prompt: sec.prompt,
         note: sec.note,
         answers: Object.fromEntries(
-          input.modelIds.map((id) => {
-            const a = sec.answers[id];
-            return [id, a ? { content: a.content, reasoning: a.reasoning, error: a.error ?? null, stats: a.stats ?? null } : null];
+          input.columns.map(({ key }) => {
+            const a = sec.answers[key];
+            return [key, a ? { content: a.content, reasoning: a.reasoning, error: a.error ?? null, stats: a.stats ?? null } : null];
           }),
         ),
       })),

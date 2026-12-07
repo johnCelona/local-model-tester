@@ -1,4 +1,11 @@
-import type { ChatMessage, ModelInfo, Settings, Stats, Suite, SuiteResult, SystemInfo } from './types';
+import type { ChatMessage, ModelInfo, Profile, ProfileSettings, SavedChat, SavedChatSummary, SavedTurn, Stats, Suite, SuiteResult, SystemInfo } from './types';
+
+/** An instance to keep when unloading. `reasoningBudget: null` matches any budget. */
+export interface KeepSpec {
+  modelId: string;
+  ctxSize: number;
+  reasoningBudget: number | null;
+}
 
 async function json<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
@@ -23,7 +30,15 @@ const send = (method: string, body?: unknown): RequestInit => ({
 export const api = {
   system: () => json<SystemInfo>('/api/system'),
   models: () => json<ModelInfo[]>('/api/models'),
-  unload: (body: { ids?: string[]; except?: string[] }) => json<unknown>('/api/unload', send('POST', body)),
+  unload: (body: { ids?: string[]; except?: KeepSpec[] }) => json<unknown>('/api/unload', send('POST', body)),
+  profiles: () => json<Profile[]>('/api/profiles'),
+  saveProfile: (p: Partial<Profile> & { name: string; settings: ProfileSettings }) => json<Profile>('/api/profiles', send('POST', p)),
+  deleteProfile: (id: string) => json<unknown>(`/api/profiles/${encodeURIComponent(id)}`, send('DELETE')),
+  chats: () => json<SavedChatSummary[]>('/api/chats'),
+  chat: (id: string) => json<SavedChat>(`/api/chats/${encodeURIComponent(id)}`),
+  saveChat: (c: { name: string; forkedFrom?: { id: string; name: string }; turns: SavedTurn[] }) => json<SavedChat>('/api/chats', send('POST', c)),
+  renameChat: (id: string, name: string) => json<SavedChat>(`/api/chats/${encodeURIComponent(id)}`, send('PATCH', { name })),
+  deleteChat: (id: string) => json<unknown>(`/api/chats/${encodeURIComponent(id)}`, send('DELETE')),
   suites: () => json<Suite[]>('/api/suites'),
   saveSuite: (suite: Partial<Suite> & { name: string; prompts: string[] }) => json<Suite>('/api/suites', send('POST', suite)),
   deleteSuite: (id: string) => json<unknown>(`/api/suites/${encodeURIComponent(id)}`, send('DELETE')),
@@ -42,7 +57,7 @@ export interface StreamHandlers {
 
 /** POST /api/chat and dispatch the server-sent events. Rejects on an `error` event. */
 export async function streamChat(
-  body: { modelId: string; messages: ChatMessage[]; settings: Partial<Settings>; exclusive: boolean },
+  body: { modelId: string; messages: ChatMessage[]; settings: ProfileSettings; exclusive: boolean },
   handlers: StreamHandlers,
   signal: AbortSignal,
 ): Promise<void> {
