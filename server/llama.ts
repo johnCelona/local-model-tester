@@ -373,8 +373,20 @@ export async function unload(ids: string[]): Promise<void> {
 
 /** Unload every instance that no keep spec matches. */
 export async function unloadExcept(keep: KeepSpec[]): Promise<void> {
-  const kept = (i: Instance) => keep.some((k) => k.modelId === i.model.id && matches(i.launch, k));
-  await Promise.all([...instances.values()].filter((i) => !kept(i)).map((i) => stop(i)));
+  // Each spec keeps exactly one instance. Exact budgets first; a "thinking off"
+  // spec (null budget) is satisfied by any instance already kept for that model +
+  // context, otherwise by one matching instance (ready preferred), not all of them.
+  const kept = new Set<Instance>();
+  for (const k of keep.filter((k) => k.reasoningBudget !== null)) {
+    for (const i of instancesOf(k.modelId)) if (matches(i.launch, k)) kept.add(i);
+  }
+  for (const k of keep.filter((k) => k.reasoningBudget === null)) {
+    const candidates = instancesOf(k.modelId).filter((i) => matches(i.launch, k));
+    if (candidates.some((i) => kept.has(i))) continue;
+    const pick = candidates.find((i) => i.isReady) ?? candidates[0];
+    if (pick) kept.add(pick);
+  }
+  await Promise.all([...instances.values()].filter((i) => !kept.has(i)).map((i) => stop(i)));
 }
 
 export function status() {

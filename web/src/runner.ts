@@ -83,7 +83,13 @@ const requestSettings = (s: ProfileSettings): ProfileSettings => ({
 });
 
 /** Stream one target's answer, reporting progress through `update`. Never throws. */
-export async function runOne(target: Target, exclusive: boolean, signal: AbortSignal, update: UpdateAnswer): Promise<void> {
+export async function runOne(
+  target: Target,
+  exclusive: boolean,
+  signal: AbortSignal,
+  update: UpdateAnswer,
+  launchBudget?: number,
+): Promise<void> {
   const key = target.key;
   if (signal.aborted) {
     update(key, { phase: 'stopped' });
@@ -91,7 +97,7 @@ export async function runOne(target: Target, exclusive: boolean, signal: AbortSi
   }
   try {
     await streamChat(
-      { modelId: target.modelId, messages: target.messages, settings: requestSettings(target.settings), exclusive },
+      { modelId: target.modelId, messages: target.messages, settings: requestSettings(target.settings), exclusive, launchBudget },
       {
         onStatus: (s) => {
           if (s.state === 'loading') update(key, { phase: 'loading', restarting: !!s.restart });
@@ -117,8 +123,14 @@ export async function runOne(target: Target, exclusive: boolean, signal: AbortSi
  */
 export async function runRound(targets: Target[], mode: ConcreteMode, signal: AbortSignal, update: UpdateAnswer): Promise<void> {
   if (mode === 'parallel') {
-    await api.unload({ except: launchCombos(targets) }).catch(() => {});
-    await Promise.all(targets.map((t) => runOne(t, false, signal, update)));
+    const combos = launchCombos(targets);
+    await api.unload({ except: combos }).catch(() => {});
+    // A "thinking off" target rides along on a sibling's process for the same model + context.
+    const hint = (t: Target) =>
+      budgetOf(t.settings.thinking) === null
+        ? (combos.find((c) => c.modelId === t.modelId && c.ctxSize === t.settings.ctxSize)?.reasoningBudget ?? undefined)
+        : undefined;
+    await Promise.all(targets.map((t) => runOne(t, false, signal, update, hint(t))));
   } else {
     for (const t of targets) await runOne(t, true, signal, update);
   }

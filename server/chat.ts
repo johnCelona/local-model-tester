@@ -21,6 +21,11 @@ interface ChatBody {
   };
   /** Unload every other model first (sequential run mode). */
   exclusive?: boolean;
+  /**
+   * With thinking off, any budget works; this says which one to use so the
+   * request shares the process a sibling column is starting in parallel.
+   */
+  launchBudget?: number;
 }
 
 export interface ChatStats {
@@ -86,7 +91,11 @@ export async function handleChat(req: Request, res: Response) {
   const thinkingOff = s.thinking === 'off';
   const launch: LaunchRequest = {
     ctxSize,
-    reasoningBudget: thinkingOff ? null : typeof s.thinking === 'number' ? clamp(s.thinking, 0, ctxSize) : -1,
+    reasoningBudget: thinkingOff
+      ? (numOrNull(body.launchBudget) ?? null)
+      : typeof s.thinking === 'number'
+        ? clamp(s.thinking, 0, ctxSize)
+        : -1,
   };
 
   try {

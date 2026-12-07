@@ -57,7 +57,7 @@ export interface StreamHandlers {
 
 /** POST /api/chat and dispatch the server-sent events. Rejects on an `error` event. */
 export async function streamChat(
-  body: { modelId: string; messages: ChatMessage[]; settings: ProfileSettings; exclusive: boolean },
+  body: { modelId: string; messages: ChatMessage[]; settings: ProfileSettings; exclusive: boolean; launchBudget?: number },
   handlers: StreamHandlers,
   signal: AbortSignal,
 ): Promise<void> {
