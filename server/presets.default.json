@@ -1,0 +1,48 @@
+[
+  {
+    "id": "quick-check",
+    "name": "Quick check",
+    "prompts": [
+      "In two sentences, explain what a large language model is to a 10-year-old.",
+      "What is 17 × 23? Show your working briefly.",
+      "Write a haiku about running software on your own computer."
+    ]
+  },
+  {
+    "id": "coding",
+    "name": "Coding",
+    "prompts": [
+      "Write a Python function that returns the n-th Fibonacci number iteratively, with a docstring and two example calls.",
+      "What does this JavaScript print and why?\n\n```js\nconsole.log([1, 2, 3].map(parseInt));\n```",
+      "Write a SQL query that returns the top 3 customers by total order value from tables customers(id, name) and orders(id, customer_id, amount).",
+      "Explain the difference between a process and a thread in under 100 words."
+    ]
+  },
+  {
+    "id": "reasoning",
+    "name": "Reasoning",
+    "prompts": [
+      "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How much does the ball cost?",
+      "If it takes 5 machines 5 minutes to make 5 widgets, how long would it take 100 machines to make 100 widgets?",
+      "Sally has 3 brothers. Each of her brothers has 2 sisters. How many sisters does Sally have?",
+      "I have a 3-gallon jug and a 5-gallon jug. How can I measure exactly 4 gallons of water?"
+    ]
+  },
+  {
+    "id": "writing",
+    "name": "Writing",
+    "prompts": [
+      "Write a polite two-paragraph email asking a professor for an extension on an assignment.",
+      "Rewrite this sentence to be clearer and more concise: \"Due to the fact that we were not in possession of the necessary information at that point in time, we were unable to make a decision.\"",
+      "Give me 5 creative names for a coffee shop run by robots, each with a one-line tagline."
+    ]
+  },
+  {
+    "id": "summarization",
+    "name": "Summarization",
+    "prompts": [
+      "Summarize the following in exactly three bullet points:\n\nRunning language models locally means the model's weights live on your own disk and all computation happens on your own hardware. Nothing you type is sent to a remote server, which makes local models attractive for private or sensitive data. The trade-off is capability: a model small enough to fit in a laptop's memory is usually less capable than the large models offered by cloud providers. Quantization, which stores weights with fewer bits, shrinks models so that larger ones fit, at a small cost in quality. Tools like llama.cpp make it practical to run these quantized models on consumer CPUs and GPUs, including Apple Silicon.",
+      "Extract every date and what happened on it as a JSON array of {date, event} from this text:\n\n\"The project kicked off on March 3, 2025. A prototype was demoed on April 18, 2025, and after feedback the team shipped version 1.0 on June 30, 2025. A security patch followed on July 9, 2025.\""
+    ]
+  }
+]
