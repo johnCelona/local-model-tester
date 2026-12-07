@@ -12,6 +12,7 @@ import { api } from '../api';
 import { defaultChatName, laneLabel, snapshotOf } from '../lanes';
 import { applyPatch, budgetOf, emptyAnswer, historyFor, launchCombos, runOne, runRound, type Target, type UpdateAnswer } from '../runner';
 import type { Answer, ChatState, ConcreteMode, Lane, ModelInfo, Profile, ProfileSettings, SavedTurn, Snapshot } from '../types';
+import { useRunProgress } from '../useRunProgress';
 import { useShortcuts } from '../useShortcuts';
 import { fmtBytes, isFinished, LETTERS } from '../util';
 import { AddToSuite } from './AddToSuite';
@@ -295,6 +296,10 @@ export function CompareView(props: Props) {
       await runOne(target, false, signal, updaterFor(turnIndex), hint);
     });
   }
+
+  // Tab title shows the latest round's progress; a notification fires if it finished in the background.
+  const lastAnswers = Object.values(chat.turns.at(-1)?.answers ?? {});
+  useRunProgress(running, lastAnswers.filter(isFinished).length, lastAnswers.length, 'All columns answered');
 
   // ⌘/Ctrl+Enter sends from anywhere on the Compare tab.
   useShortcuts([{ keys: ['Enter'], mod: true, allowInInput: true, enabled: active, run: () => void send() }]);

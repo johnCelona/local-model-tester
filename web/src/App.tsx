@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api';
+import { AddModelDialog } from './components/AddModelDialog';
 import { CompareView } from './components/CompareView';
 import { HistoryView } from './components/HistoryView';
 import { ModelLibrary } from './components/ModelLibrary';
@@ -7,9 +8,11 @@ import { ProfilesView } from './components/ProfilesView';
 import { RunPanel, SettingsPanel } from './components/SettingsPanel';
 import { ShortcutsOverlay } from './components/ShortcutsOverlay';
 import { SuitesView, type Contestant } from './components/SuitesView';
+import { UsagePill, UsageWidget, useUsage } from './components/UsageWidget';
 import { DEFAULT_SETTINGS, laneFor, modelName, newId, pickSettings, settingsEqual, snapshotOf } from './lanes';
 import { combosBytes, effectiveMode, launchCombos } from './runner';
 import { DEFAULT_PROFILE_ID, type ChatState, type Lane, type ModelInfo, type Prefs, type Profile, type ProfileSettings, type SavedChat, type SystemInfo } from './types';
+import { useDownloads } from './useDownloads';
 import { useShortcuts } from './useShortcuts';
 import { fmtBytes, LETTERS, useStored } from './util';
 
@@ -78,6 +81,8 @@ export default function App() {
   /** Prompts sent in Compare this session (memory only), for ↑ / ↓ recall. */
   const [sentPrompts, setSentPrompts] = useState<string[]>([]);
   const [showShortcuts, setShowShortcuts] = useState(false);
+  const [showAddModel, setShowAddModel] = useState(false);
+  const [usageCollapsed, setUsageCollapsed] = useStored('arena.usageCollapsed', false);
   /** The running Compare round or suite run (only one runs at a time). */
   const abortRef = useRef<AbortController | null>(null);
 
@@ -147,6 +152,9 @@ export default function App() {
       setLoadError(`Cannot load profiles: ${err instanceof Error ? err.message : err}`);
     }
   }, []);
+
+  const { downloads, start: startDownload, cancel: cancelDownload } = useDownloads(() => void refreshModels());
+  const { usage, refresh: refreshUsage } = useUsage(usageCollapsed);
 
   useEffect(() => {
     api.system().then(setSystem, (err) => setLoadError(`Cannot reach the API server: ${err.message}`));
@@ -321,14 +329,26 @@ export default function App() {
   const unloadAll = async () => {
     await api.unload({ except: [] }).catch(() => {});
     await refreshModels();
+    void refreshUsage();
   };
   const unloadOne = async (id: string) => {
     await api.unload({ ids: [id] }).catch(() => {});
     await refreshModels();
+    void refreshUsage();
+  };
+  const unloadInstance = async (key: string) => {
+    await api.unload({ keys: [key] }).catch(() => {});
+    await Promise.all([refreshModels(), refreshUsage()]);
+  };
+  /** Delete a model's file(s). Lanes using it are dropped by the lane check once the list refreshes. */
+  const deleteModel = async (m: ModelInfo) => {
+    await api.deleteModel(m.id);
+    await refreshModels();
+    void refreshUsage();
   };
 
   return (
-    <div className="app">
+    <div className={`app ${usageCollapsed ? '' : 'usage-open'}`}>
       <header className="topbar">
         <div className="brand">
           <span className="logo">⚖︎</span> Local Model Arena
@@ -347,8 +367,21 @@ export default function App() {
         <button className="ghost small icon-btn shortcuts-btn" title="Keyboard shortcuts (?)" onClick={() => setShowShortcuts(true)}>
           ?
         </button>
+        {usageCollapsed && <UsagePill usage={usage} onExpand={() => setUsageCollapsed(false)} />}
       </header>
       {showShortcuts && <ShortcutsOverlay onClose={() => setShowShortcuts(false)} />}
+      {showAddModel && (
+        <AddModelDialog
+          ctxSize={selectedLane?.settings.ctxSize ?? system?.ctxSize ?? 8192}
+          downloads={downloads}
+          onStart={startDownload}
+          onCancel={cancelDownload}
+          onClose={() => setShowAddModel(false)}
+        />
+      )}
+      {!usageCollapsed && (
+        <UsageWidget usage={usage} onCollapse={() => setUsageCollapsed(true)} onUnload={(inst) => unloadInstance(inst.key)} />
+      )}
 
       <aside className="sidebar">
         {loadError && <pre className="error">{loadError}</pre>}
@@ -386,6 +419,10 @@ export default function App() {
           onRefresh={() => void refreshModels()}
           onUnload={(id) => void unloadOne(id)}
           onUnloadAll={() => void unloadAll()}
+          onAdd={() => setShowAddModel(true)}
+          onDelete={deleteModel}
+          downloads={downloads}
+          onCancelDownload={(id) => void cancelDownload(id)}
         />
         {system && (
           <div className="system muted small">

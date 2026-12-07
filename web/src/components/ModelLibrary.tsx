@@ -1,7 +1,9 @@
+import { useState } from 'react';
 import type { KeepSpec } from '../api';
 import { combosBytes } from '../runner';
-import type { ConcreteMode, ModelInfo, RunMode, SystemInfo } from '../types';
+import type { ConcreteMode, DownloadInfo, ModelInfo, RunMode, SystemInfo } from '../types';
 import { estimateBytes, fmtBytes } from '../util';
+import { DownloadProgress } from './AddModelDialog';
 
 interface Props {
   models: ModelInfo[];
@@ -17,10 +19,19 @@ interface Props {
   onRefresh: () => void;
   onUnload: (id: string) => void;
   onUnloadAll: () => void;
+  onAdd: () => void;
+  onDelete: (model: ModelInfo) => Promise<void>;
+  downloads: DownloadInfo[];
+  onCancelDownload: (id: string) => void;
 }
 
 export function ModelLibrary(props: Props) {
-  const { models, modelMap, combos, usedBy, system, runMode, mode, busy, onRefresh, onUnload, onUnloadAll } = props;
+  const { models, modelMap, combos, usedBy, system, runMode, mode, busy, onRefresh, onUnload, onUnloadAll, onAdd, downloads } = props;
+  const [deleting, setDeleting] = useState<ModelInfo | null>(null);
+  // Running downloads, failed ones (until dismissed) and ones that just finished.
+  const shownDownloads = downloads.filter(
+    (d) => d.state === 'downloading' || d.state === 'error' || (d.state === 'done' && d.finishedAt !== null && Date.now() - d.finishedAt < 30_000),
+  );
   const totalEst = combosBytes(combos, modelMap);
   const budget = system?.budgetBytes ?? 0;
   const fits = budget > 0 && totalEst <= budget;
@@ -33,6 +44,9 @@ export function ModelLibrary(props: Props) {
       <div className="panel-head">
         <h2>Model library</h2>
         <div className="row gap-s">
+          <button className="ghost small add-model-btn" onClick={onAdd} title="Download a GGUF model from Hugging Face">
+            + Add model
+          </button>
           <button className="ghost small" onClick={onRefresh} disabled={busy} title="Rescan the models folder">
             Rescan
           </button>
@@ -41,6 +55,14 @@ export function ModelLibrary(props: Props) {
           </button>
         </div>
       </div>
+
+      {shownDownloads.length > 0 && (
+        <div className="library-downloads">
+          {shownDownloads.map((d) => (
+            <DownloadProgress key={d.id} d={d} onCancel={() => props.onCancelDownload(d.id)} />
+          ))}
+        </div>
+      )}
 
       {models.length === 0 && (
         <p className="muted small">
@@ -72,11 +94,22 @@ export function ModelLibrary(props: Props) {
                   {lanes && <span> · column {lanes.join(', ')}</span>}
                 </span>
               </span>
-              {m.loaded && (
-                <button className="ghost small" onClick={() => onUnload(m.id)} disabled={busy} title="Free this model's memory">
-                  Unload
+              <span className="row gap-s model-actions">
+                {m.loaded && (
+                  <button className="ghost small" onClick={() => onUnload(m.id)} disabled={busy} title="Free this model's memory">
+                    Unload
+                  </button>
+                )}
+                <button
+                  className="ghost small model-delete"
+                  onClick={() => setDeleting(m)}
+                  disabled={busy}
+                  title="Delete this model's file from disk"
+                  aria-label={`Delete ${m.name}`}
+                >
+                  Delete
                 </button>
-              )}
+              </span>
             </li>
           );
         })}
@@ -99,6 +132,76 @@ export function ModelLibrary(props: Props) {
           </div>
         </div>
       )}
+      {deleting && (
+        <DeleteModelDialog
+          model={deleting}
+          modelsDir={system?.modelsDir ?? 'MODELS_DIR'}
+          lanes={usedBy.get(deleting.id)}
+          onCancel={() => setDeleting(null)}
+          onConfirm={async () => {
+            await props.onDelete(deleting);
+            setDeleting(null);
+          }}
+        />
+      )}
     </section>
+  );
+}
+
+function DeleteModelDialog(props: {
+  model: ModelInfo;
+  modelsDir: string;
+  lanes: string[] | undefined;
+  onCancel: () => void;
+  onConfirm: () => Promise<void>;
+}) {
+  const { model, modelsDir, lanes, onCancel } = props;
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const confirm = async () => {
+    setWorking(true);
+    setError(null);
+    try {
+      await props.onConfirm();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setWorking(false);
+    }
+  };
+  return (
+    <div
+      className="modal-backdrop"
+      onMouseDown={(e) => e.target === e.currentTarget && !working && onCancel()}
+      onKeyDown={(e) => {
+        e.stopPropagation(); // app shortcuts stay off while the dialog is open
+        if (e.key === 'Escape' && !working) onCancel();
+      }}
+    >
+      <div className="modal delete-model-dialog" role="dialog" aria-label="Delete model">
+        <h3>Delete {model.name}?</h3>
+        <p className="small">
+          This permanently deletes {model.shards > 1 ? `these ${model.shards} files` : 'this file'} ({fmtBytes(model.sizeBytes)}) from disk:
+        </p>
+        <code className="delete-path">
+          {modelsDir}/{model.relPath}
+          {model.shards > 1 && ` (+${model.shards - 1} more part${model.shards > 2 ? 's' : ''})`}
+        </code>
+        <p className="muted small">
+          {model.loaded && 'It is unloaded first. '}
+          {lanes && `Column${lanes.length > 1 ? 's' : ''} ${lanes.join(', ')} use${lanes.length > 1 ? '' : 's'} it and will be removed. `}
+          The folder is removed too if nothing else is left in it.
+        </p>
+        {error && <div className="error">{error}</div>}
+        <div className="row gap-s modal-actions">
+          <div className="spacer" />
+          <button className="ghost delete-model-cancel" onClick={onCancel} disabled={working} autoFocus>
+            Cancel
+          </button>
+          <button className="danger delete-model-confirm" onClick={() => void confirm()} disabled={working}>
+            {working ? 'Deleting…' : 'Delete'}
+          </button>
+        </div>
+      </div>
+    </div>
   );
 }

@@ -4,9 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { handleChat } from './chat.js';
 import { config } from './config.js';
-import { cleanupStaleProcesses, killAllSync, llamaServerVersion, status, unload, unloadExcept, type KeepSpec } from './llama.js';
+import { abortAllDownloads, cancelDownload, HfError, inspect, listDownloads, startDownload } from './hf.js';
+import { cleanupStaleProcesses, killAllSync, llamaServerVersion, status, unload, unloadExcept, unloadKeys, type KeepSpec } from './llama.js';
 import { memoryBudget } from './memory.js';
-import { scanModels } from './models.js';
+import { deleteModelFiles, scanModels } from './models.js';
+import { invalidateUsage, usage } from './usage.js';
 import * as store from './store.js';
 
 const app = express();
@@ -38,7 +40,7 @@ app.get(
     const running = status();
     const models = await scanModels();
     res.json(
-      models.map(({ file: _file, ...m }) => {
+      models.map(({ file: _file, files: _files, ...m }) => {
         const mine = running.filter((s) => s.id === m.id);
         return { ...m, loaded: mine.length > 0, ready: mine.some((s) => s.ready), instances: mine.length };
       }),
@@ -57,9 +59,12 @@ app.post(
   route(async (req, res) => {
     // ids: unload every instance of these models. except: keep instances matching
     // {modelId, ctxSize, reasoningBudget|null}; a bare model id string keeps all of that model's instances.
-    const { ids, except } = (req.body ?? {}) as { ids?: string[]; except?: unknown[] };
-    if (Array.isArray(ids)) await unload(ids.map(String));
+    // keys: unload these exact instances (`modelId|ctxSize|reasoningBudget`, as in /api/status).
+    const { ids, except, keys } = (req.body ?? {}) as { ids?: string[]; except?: unknown[]; keys?: string[] };
+    if (Array.isArray(keys)) await unloadKeys(keys.map(String));
+    else if (Array.isArray(ids)) await unload(ids.map(String));
     else await unloadExcept(Array.isArray(except) ? except.flatMap(toKeepSpecs) : []);
+    invalidateUsage();
     res.json(status());
   }),
 );
@@ -74,6 +79,69 @@ function toKeepSpecs(e: unknown): KeepSpec[] {
   if (!k || typeof k.modelId !== 'string' || typeof k.ctxSize !== 'number') return [];
   return [{ modelId: k.modelId, ctxSize: k.ctxSize, reasoningBudget: typeof k.reasoningBudget === 'number' ? k.reasoningBudget : null }];
 }
+
+// ---------------------------------------------------------------- model files
+
+app.delete(
+  '/api/models',
+  route(async (req, res) => {
+    const id = typeof req.query.id === 'string' ? req.query.id : '';
+    const model = (await scanModels()).find((m) => m.id === id);
+    if (!model) {
+      res.status(404).json({ error: `Model not found: ${id}` });
+      return;
+    }
+    await unload([model.id]);
+    invalidateUsage();
+    const removed = await deleteModelFiles(model);
+    await scanModels();
+    res.json({ ok: true, removed: removed.length });
+  }),
+);
+
+app.get('/api/usage', route(async (_req, res) => res.json(await usage())));
+
+// ---------------------------------------------------------------- Hugging Face downloads
+
+/** HfError → its status and message; anything else goes to the generic error handler. */
+const hfRoute = (fn: (req: Request, res: Response) => Promise<unknown>) =>
+  route(async (req, res) => {
+    try {
+      await fn(req, res);
+    } catch (err) {
+      if (!(err instanceof HfError)) throw err;
+      res.status(err.status).json({ error: err.message });
+    }
+  });
+
+app.get(
+  '/api/hf/inspect',
+  hfRoute(async (req, res) => {
+    const repo = typeof req.query.repo === 'string' ? req.query.repo.trim() : '';
+    const file = typeof req.query.file === 'string' && req.query.file.trim() ? req.query.file.trim() : null;
+    const ctx = Number(req.query.ctx);
+    res.json(await inspect(repo, file, Number.isFinite(ctx) && ctx > 0 ? ctx : config.ctxSize));
+  }),
+);
+
+app.get('/api/downloads', (_req, res) => {
+  res.json(listDownloads());
+});
+app.post(
+  '/api/downloads',
+  hfRoute(async (req, res) => {
+    const { repo, file } = req.body ?? {};
+    res.json(await startDownload(repo, file));
+  }),
+);
+app.delete(
+  '/api/downloads/:id',
+  route(async (req, res) => {
+    const ok = await cancelDownload(String(req.params.id));
+    if (!ok) res.status(404).json({ error: 'Download not found' });
+    else res.json({ ok: true });
+  }),
+);
 
 app.get('/api/suites', route(async (_req, res) => res.json(await store.listSuites())));
 app.post(
@@ -226,6 +294,7 @@ const shutdown = (signal: string) => {
   shuttingDown = true;
   console.log(`\n${signal}: stopping models...`);
   killAllSync(); // children are signalled synchronously; no need to wait for them
+  abortAllDownloads();
   server.close();
   process.exit(0);
 };

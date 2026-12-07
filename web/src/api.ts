@@ -1,4 +1,4 @@
-import type { ChatMessage, ModelInfo, Profile, ProfileSettings, SavedChat, SavedChatSummary, SavedTurn, Stats, Suite, SuiteResult, SystemInfo } from './types';
+import type { ChatMessage, DownloadInfo, HfInspect, ModelInfo, Profile, ProfileSettings, SavedChat, SavedChatSummary, SavedTurn, Stats, Suite, SuiteResult, SystemInfo, UsageInfo } from './types';
 
 /** An instance to keep when unloading. `reasoningBudget: null` matches any budget. */
 export interface KeepSpec {
@@ -30,7 +30,14 @@ const send = (method: string, body?: unknown): RequestInit => ({
 export const api = {
   system: () => json<SystemInfo>('/api/system'),
   models: () => json<ModelInfo[]>('/api/models'),
-  unload: (body: { ids?: string[]; except?: KeepSpec[] }) => json<unknown>('/api/unload', send('POST', body)),
+  unload: (body: { ids?: string[]; except?: KeepSpec[]; keys?: string[] }) => json<unknown>('/api/unload', send('POST', body)),
+  deleteModel: (id: string) => json<{ ok: boolean; removed: number }>(`/api/models?id=${encodeURIComponent(id)}`, send('DELETE')),
+  usage: () => json<UsageInfo>('/api/usage'),
+  inspectHf: (repo: string, file: string | null, ctx: number) =>
+    json<HfInspect>(`/api/hf/inspect?${new URLSearchParams({ repo, ctx: String(ctx), ...(file ? { file } : {}) })}`),
+  downloads: () => json<DownloadInfo[]>('/api/downloads'),
+  startDownload: (repo: string, file: string) => json<DownloadInfo>('/api/downloads', send('POST', { repo, file })),
+  cancelDownload: (id: string) => json<unknown>(`/api/downloads/${encodeURIComponent(id)}`, send('DELETE')),
   profiles: () => json<Profile[]>('/api/profiles'),
   saveProfile: (p: Partial<Profile> & { name: string; settings: ProfileSettings }) => json<Profile>('/api/profiles', send('POST', p)),
   deleteProfile: (id: string) => json<unknown>(`/api/profiles/${encodeURIComponent(id)}`, send('DELETE')),

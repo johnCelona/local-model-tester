@@ -3,6 +3,7 @@ import { api } from '../api';
 import { applyPatch, emptyAnswer, runOne, runRound, type Target, type UpdateAnswer } from '../runner';
 import { contestantLabel, describeResult, standings, summarize, type SuiteRunItem } from '../suites';
 import type { ConcreteMode, ModelInfo, Snapshot, Suite, SuiteResult } from '../types';
+import { requestNotificationPermission, useRunProgress } from '../useRunProgress';
 import { useShortcuts } from '../useShortcuts';
 import { fmtBytes, isFinished, LETTERS, shuffle, useStored } from '../util';
 import { ExportMenu } from './ExportMenu';
@@ -94,6 +95,7 @@ export function SuitesView(props: Props) {
 
   async function start(s: Suite, contestants: Contestant[], mode: ConcreteMode) {
     if (busy || contestants.length === 0) return;
+    requestNotificationPermission(); // so a long run can say when it's done
     const judging = judge && contestants.length >= 2;
     const ids = contestants.map((c) => c.id);
     const modelIds = judging && hideNames ? shuffle(ids) : ids;
@@ -237,11 +239,15 @@ export function SuitesView(props: Props) {
     await reload(s.id);
   }
 
+  const runTotal = run ? run.items.length * run.modelIds.length : 0;
+  const runFinished = run ? run.items.reduce((n, it) => n + run.modelIds.filter((id) => isFinished(it.answers[id])).length, 0) : 0;
+  useRunProgress(running, runFinished, runTotal, `Suite '${run?.suite.name ?? ''}' finished`);
+
   // ------------------------------------------------------------ render: run + scorecard
 
   if (run) {
-    const total = run.items.length * run.modelIds.length;
-    const finished = run.items.reduce((n, it) => n + run.modelIds.filter((id) => isFinished(it.answers[id])).length, 0);
+    const total = runTotal;
+    const finished = runFinished;
     const judgedCount = run.items.filter((it) => it.pick !== undefined).length;
     const item = run.items[run.current];
     const itemDone = run.modelIds.every((id) => isFinished(item.answers[id]));

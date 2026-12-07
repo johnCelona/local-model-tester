@@ -371,6 +371,12 @@ export async function unload(ids: string[]): Promise<void> {
   await Promise.all([...instances.values()].filter((i) => idSet.has(i.model.id)).map((i) => stop(i)));
 }
 
+/** Unload specific instances by key (`modelId|ctxSize|reasoningBudget`). */
+export async function unloadKeys(keys: string[]): Promise<void> {
+  const keySet = new Set(keys);
+  await Promise.all([...instances.values()].filter((i) => keySet.has(i.key)).map((i) => stop(i)));
+}
+
 /** Unload every instance that no keep spec matches. */
 export async function unloadExcept(keep: KeepSpec[]): Promise<void> {
   // Each spec keeps exactly one instance. Exact budgets first; a "thinking off"
@@ -399,6 +405,7 @@ export function status() {
     port: i.port,
     pid: i.proc?.pid ?? null,
     ready: i.isReady,
+    startedAt: i.startedAt,
   }));
 }
 

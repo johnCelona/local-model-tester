@@ -53,7 +53,29 @@ sent to a cloud service.
   context windows and compared with your RAM. **Auto** runs columns in parallel when they fit, or one at a time
   (load → answer → unload) when they don't. You can also force either mode in the sidebar's **Run** section.
 - **Model library.** The sidebar lists every model found with its quantization, size, load state and an
-  **Unload** button.
+  **Unload** button. Hover a model for **Delete**: a confirm dialog shows the file path and size, then the model is
+  unloaded and only its `.gguf` file(s) are deleted, plus its folder if nothing else is left in it. Columns using
+  it are removed; profiles that point at it are marked *(missing)*.
+- **Download models from Hugging Face.** **+ Add model** in the library opens a downloader. Paste whatever you
+  copied: `org/repo`, a model link, a file link (`…/blob/main/file.gguf` or `…/resolve/main/file.gguf`), or an
+  `hf download org/repo [file.gguf]` command. Before anything downloads you see every GGUF file in the repo
+  (split files grouped, vision projectors skipped) with its download size, quantization, estimated memory at the
+  selected column's context window, and a fit badge: **Fits** (within the memory budget), **Tight** (up to 15%
+  over) or **Won't fit**. It also shows the parameter count, architecture, trained context length, license and
+  your free disk space, and pre-selects the file you named or a recommended one (the largest Q4/Q5 that fits).
+  Downloads go to `MODELS_DIR/<repo name without -GGUF>/` as a `.part` file that is renamed when complete, with
+  progress, speed and **Cancel** (which removes the partial file) in the dialog and in the library. The library
+  rescans when a download finishes. Repos without GGUF files (for example plain safetensors) get an explanation
+  instead. For **gated** models (Llama, Gemma, …), accept the license on the model's Hugging Face page, create a
+  read token at huggingface.co/settings/tokens and set `HF_TOKEN` in `.env`.
+- **Usage panel.** A small panel in the bottom-right corner lists every running llama-server process: model,
+  context window, thinking cap, ready or loading (with elapsed seconds), its real memory, and an **Unload** button.
+  Below that: total memory used vs. the budget, and free system memory. Memory is the process's resident size,
+  which includes the memory-mapped weights the GPU uses (values are approximate, marked ≈). **–** minimizes it to a
+  *Usage* pill in the top bar; click the pill to bring it back.
+- **Run progress.** While a Compare round or suite run is going, the browser tab title shows progress, e.g.
+  `(5/12) Local Model Arena`. If a run takes longer than 20 seconds and finishes while the tab is in the
+  background, a browser notification says so (permission is asked the first time you start a suite run).
 
 ### Keyboard shortcuts
 
@@ -97,8 +119,9 @@ stops every model process.
 
 ### Getting models
 
-Download a single quantized file per model rather than a whole repository, because GGUF repos usually contain
-every quantization level:
+The easiest way is **+ Add model** in the app's model library (see Features above). To download by hand instead,
+get a single quantized file per model rather than a whole repository, because GGUF repos usually contain every
+quantization level:
 
 ```bash
 brew install hf   # or: pip install -U huggingface_hub
@@ -126,6 +149,7 @@ All settings are optional environment variables, read from `.env`:
 | `GPU_BUDGET_FRACTION` | `0.66` | Share of RAM treated as usable when choosing parallel vs. sequential |
 | `LOAD_TIMEOUT_MS` | `180000` | How long to wait for a model to load |
 | `DATA_DIR` | `data` | Where profiles, saved chats, suites and results are stored |
+| `HF_TOKEN` | (none) | Hugging Face read token, only needed to download gated models. Sent only to huggingface.co |
 
 ## Production build
 
@@ -176,7 +200,9 @@ server/            Express API + llama-server process manager
   index.ts         routes, static hosting, graceful shutdown
   llama.ts         start/stop/health-check llama-server processes
   chat.ts          streaming chat proxy → server-sent events + stats
-  models.ts        GGUF discovery (shards, quantization, size)
+  models.ts        GGUF discovery (shards, quantization, size), safe model deletion
+  hf.ts            Hugging Face repo inspection + downloads into MODELS_DIR
+  usage.ts         real memory of running llama-server processes
   memory.ts        memory estimates and budget
   store.ts         profiles, saved chats, suites + results persistence (data/*.json)
 web/src/           React UI
@@ -184,9 +210,11 @@ web/src/           React UI
   lanes.ts         lane helpers: snapshots, settings diffs, labels
   runner.ts        parallel / sequential orchestration, per-lane history
   useShortcuts.ts  window-level keyboard shortcuts + the cheat-sheet list
+  useDownloads.ts  download list polling; hfInput.ts parses pasted Hugging Face names/links/commands
+  useRunProgress.ts  tab-title progress + "finished" notifications
   suites.ts        scorecard + standings maths
   components/      CompareView, LaneChips, SettingsPanel, SettingsFields, ProfilesView, HistoryView,
-                   ModelLibrary, SuitesView, Scorecard, ChangeMarker, AddToSuite, ShortcutsOverlay, …
+                   ModelLibrary, AddModelDialog, UsageWidget, SuitesView, Scorecard, ChangeMarker, AddToSuite, …
 ```
 
 ## License

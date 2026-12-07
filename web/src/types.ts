@@ -169,3 +169,73 @@ export interface ChatMessage {
   role: 'user' | 'assistant';
   content: string;
 }
+
+// ---------------------------------------------------------------- downloads + usage
+
+export type Fit = 'fits' | 'tight' | 'no';
+
+export interface HfFile {
+  name: string;
+  files: { path: string; size: number }[];
+  sizeBytes: number;
+  quant: string | null;
+  estBytes: number;
+  fit: Fit;
+  local: boolean;
+}
+
+export interface HfInspect {
+  repo: string;
+  gated: boolean;
+  license: string | null;
+  params: number | null;
+  paramsSource: 'metadata' | 'name' | null;
+  architecture: string | null;
+  contextLength: number | null;
+  ctxSize: number;
+  budgetBytes: number;
+  freeDiskBytes: number | null;
+  hasToken: boolean;
+  folder: string;
+  files: HfFile[];
+  recommended: string | null;
+  requested: { file: string; found: string | null } | null;
+  noGguf: string | null;
+}
+
+export interface DownloadInfo {
+  id: string;
+  repo: string;
+  name: string;
+  folder: string;
+  totalBytes: number;
+  receivedBytes: number;
+  bytesPerSec: number;
+  state: 'downloading' | 'done' | 'error' | 'cancelled';
+  error: string | null;
+  startedAt: number;
+  finishedAt: number | null;
+}
+
+export interface UsageInstance {
+  id: string;
+  name: string;
+  key: string;
+  ctxSize: number;
+  reasoningBudget: number;
+  port: number;
+  pid: number | null;
+  ready: boolean;
+  startedAt: number;
+  memBytes: number | null;
+}
+
+export interface UsageInfo {
+  instances: UsageInstance[];
+  usedBytes: number;
+  totalBytes: number;
+  budgetBytes: number;
+  freeBytes: number;
+  method: string;
+  measuredAt: number;
+}
